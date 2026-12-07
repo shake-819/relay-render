@@ -1,0 +1,7 @@
+flask
+flask-compress
+requests
+curl-cffi
+beautifulsoup4
+chardet
+zstandard
