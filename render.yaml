@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: relay-render
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main-32-render.py
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: SESSION_SECRET
+        generateValue: true
