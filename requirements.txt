@@ -3,5 +3,7 @@ flask-compress
 requests
 curl-cffi
 beautifulsoup4
+lxml
+urllib3
 chardet
 zstandard
