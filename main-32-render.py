@@ -1155,6 +1155,8 @@ def extract_and_store_clearance_from_resp(resp, target_host, fp):
 # ============================================================================
 _PROTECT_JS = r"""
 (function() {
+    var _TRACE_DEBUG = false;
+    function _trace() {}
     var __CFG = window.__RELAY_CFG || {};
     var _BASE = __CFG.base || '';
     var _DISABLE_SW = !!__CFG.disableSw;
@@ -4382,39 +4384,9 @@ HOME_HTML = """
           </div>
           <div class="helper"><span class="helper-icon">i</span><span>https:// は省略して入力できます</span></div>
         </form>
-        <form class="save-box" action="/__relay/eng_base" method="post" style="margin-top:18px">
-          <div class="save-title">対象サイトのメインURL（統合プレイヤーの解決先）</div>
-          <input class="name-input" id="eng-base" name="base" type="text" placeholder="https://example.com">
-          <button class="save-button" type="submit">変更する</button>
-        </form>
       </section>
     </main>
   </div>
-  <div class="toast" id="toast"></div>
-  <script>
-    (function () {
-      var toast = document.getElementById("toast");
-      var toastTimer;
-
-      function showToast(message, isError) {
-        toast.textContent = message;
-        toast.className = "toast show" + (isError ? " error" : "");
-        window.clearTimeout(toastTimer);
-        toastTimer = window.setTimeout(function () { toast.className = "toast"; }, 2600);
-      }
-
-      var engBaseInput = document.getElementById("eng-base");
-      if (engBaseInput) {
-        fetch("/__relay/eng_base")
-          .then(function (r) { return r.json(); })
-          .then(function (d) { if (d.base) engBaseInput.value = d.base; })
-          .catch(function () {});
-      }
-      if (new URLSearchParams(window.location.search).get("eng_base") === "ok") {
-        showToast("メインURLを変更しました（再起動すると環境変数の値に戻ります）");
-      }
-    }());
-  </script>
 </body>
 </html>
 """
@@ -4439,6 +4411,7 @@ def redirect_form():
     if not raw:
         return "URLが空です"
     url = normalize_input_url(raw)
+    _auto_eng_base(url)
     values = request.args if request.method == "GET" else request.form
     forwarded = {}
     for key in values:
@@ -5482,6 +5455,46 @@ def set_eng_base(new_base):
         _media_cache.clear()
         _media_cache_size = 0
     return base
+
+
+def _auto_eng_base(url):
+    """Auto-sync ENG_BASE from a /go entry URL (replaces the home-page form).
+
+    Switches only on a strong target-site signal so browsing an ordinary
+    site cannot poison the unified player's base:
+      * host family match: digits stripped from the host equal those of
+        the current ENG host (loli63.top -> loli61.top), or loli<digits>.top
+      * or a maccms vod path (/index.php/vod/, /vod/play/, /vod/detail/,
+        /voddetail/) -- a deep link into the same-system site.
+    Runtime-only, same as set_eng_base: a restart reverts to SUB_BASE_URL.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return
+    host = parsed.hostname.lower()
+    path = (parsed.path or "").lower()
+    skeleton = re.sub(r"\d+", "", host)
+    cur_skeleton = re.sub(r"\d+", "", (_ENG_HOST or "").lower())
+    is_family = bool(re.fullmatch(r"loli\d+\.top", host)) or (
+        bool(skeleton) and skeleton == cur_skeleton
+    )
+    is_vod = any(
+        m in path
+        for m in ("/index.php/vod/", "/vod/play/", "/vod/detail/", "/voddetail/")
+    )
+    if not (is_family or is_vod):
+        return
+    base = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    if base == ENG_BASE:
+        return
+    try:
+        set_eng_base(base)
+        log.info("eng_base auto -> %s (from /go host=%s)", base, host)
+    except ValueError:
+        pass
 
 
 ENG_LOW = string.ascii_lowercase
