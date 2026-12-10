@@ -4688,6 +4688,35 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         if request.headers.get("Origin"):
             headers["Origin"] = page_origin or target_origin
 
+        # Forward end-to-end custom headers (verification / CSRF tokens
+        # etc.). The old whitelist-only forwarding silently dropped any
+        # header the page's JS added to fetch/XHR -- e.g. a token header
+        # on a POST like /__v_grant, which the upstream then rejects
+        # with 403. Hop-by-hop, relay-generated and front-proxy headers
+        # stay excluded; everything already set above wins.
+        _skip_custom = {
+            "host", "cookie", "content-length", "connection", "keep-alive",
+            "transfer-encoding", "te", "trailer", "upgrade", "via",
+            "accept-encoding", "referer", "accept", "origin", "user-agent",
+            "content-type", "range", "if-range", "if-none-match",
+            "if-modified-since", "accept-charset", "x-requested-with",
+            "authorization", "upgrade-insecure-requests", "forwarded",
+        }
+        _have = {k.lower() for k in headers}
+        for _hn, _hv in request.headers.items():
+            _lk = _hn.lower()
+            if (
+                _lk in _skip_custom
+                or _lk in _have
+                or _lk.startswith("sec-")
+                or _lk.startswith("x-forwarded-")
+                or _lk.startswith("x-relay")
+                or _lk.startswith("relay-")
+                or _lk.startswith("cf-")
+            ):
+                continue
+            headers[_hn] = _hv
+
         headers = finalize_headers(headers)  # ← 追加（この位置）
 
         if stream_mode:
