@@ -3322,6 +3322,18 @@ def detect_next_page_url(soup, base_url):
 
 # ============ HTML 書き換え ============
 def rewrite_html_urls(soup, base_url):
+    # Honor the document's <base href>: sites that declare one resolve
+    # their relative links against it (usually the site root), NOT
+    # against the page URL. Resolving against the page URL instead
+    # produced URLs like /vod/detail/id/index.php/vod/play/... (the
+    # play path appended under the detail page's directory), which
+    # 404 and make the unified player fail with "resolve failed".
+    page_url = base_url
+    _base_tag = soup.find("base", href=True)
+    if _base_tag is not None:
+        _bh = abs_url(page_url, _base_tag.get("href"))
+        if _bh and str(_bh).startswith(("http://", "https://")):
+            base_url = str(_bh)
     IMG_LAZY_ATTRS = [
         "data-src",
         "data-lazy-src",
@@ -3451,7 +3463,7 @@ def rewrite_html_urls(soup, base_url):
             )
 
     for form in soup.find_all("form"):
-        action = form.get("action") or base_url
+        action = form.get("action") or page_url
         if str(action).strip().lower().startswith("javascript:"):
             continue
         action_url = abs_url(base_url, action)
@@ -5592,7 +5604,91 @@ class _RawResp:
             pass
 
 
-def _eng_http(url, headers, *, stream=False, timeout=_ENG_TIMEOUT_MEDIA):
+class _ImpHeaders(dict):
+    """dict headers with a getlist() shim for _uni_jar_absorb."""
+
+    def __init__(self, items, set_cookies):
+        super().__init__(items)
+        self._set_cookies = list(set_cookies)
+
+    def getlist(self, name):
+        if name.lower() == "set-cookie":
+            return list(self._set_cookies)
+        v = self.get(name)
+        return [v] if v is not None else []
+
+
+class _ImpResp:
+    """curl_cffi response dressed as a urllib3 one for eng_fetch."""
+
+    __slots__ = ("status", "headers", "data")
+
+    def __init__(self, resp):
+        self.status = resp.status_code
+        set_cookies = []
+        try:
+            for ck in resp.cookies.jar:
+                set_cookies.append(f"{ck.name}={ck.value}")
+        except Exception:
+            pass
+        if not set_cookies:
+            try:
+                raw = resp.headers.get_list("set-cookie")
+                set_cookies = list(raw or [])
+            except Exception:
+                pass
+        self.headers = _ImpHeaders(
+            {k.lower(): v for k, v in resp.headers.items()}, set_cookies
+        )
+        self.data = resp.content or b""
+
+    def release_conn(self):
+        pass
+
+    def drain_conn(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def _eng_http_imp(url, headers, timeout):
+    """One GET with browser TLS impersonation (curl_cffi).
+
+    The resolve chain normally runs on plain urllib3 with a fixed old
+    UA, which Cloudflare-fronted hosts reject outright (no player cfg,
+    resolve failed). This is the fallback transport for those hosts;
+    UA/sec-ch-ua are aligned with the impersonated Chrome major.
+    """
+    h = dict(headers)
+    h["User-Agent"] = REAL_CHROME_UA
+    h["sec-ch-ua"] = SEC_CH_UA
+    h["sec-ch-ua-mobile"] = "?0"
+    h["sec-ch-ua-platform"] = '"Windows"'
+    connect_t = getattr(timeout, "connect_timeout", None) or 6.0
+    read_t = getattr(timeout, "read_timeout", None) or 25.0
+    last = None
+    for attempt in range(2):
+        try:
+            resp = crequests.get(
+                url,
+                headers=h,
+                impersonate=CF_IMPERSONATE,
+                timeout=(connect_t, read_t),
+                allow_redirects=False,
+                verify=False,
+            )
+            return _ImpResp(resp)
+        except Exception as exc:
+            last = exc
+            if attempt == 0:
+                time.sleep(0.15)
+    raise last
+
+
+def _eng_http(url, headers, *, stream=False, timeout=_ENG_TIMEOUT_MEDIA, imp=False):
+    if imp and not stream:
+        return _eng_http_imp(url, headers, timeout)
     last = None
     for attempt in range(2):
         try:
@@ -5624,7 +5720,7 @@ def _eng_catchall(r):
     return "<body></body>" in t and "sliderCaptcha_root" not in t and ".m3u8" not in t
 
 
-def eng_fetch(url, referer, cookie, *, media=False, rng=None, stream=False):
+def eng_fetch(url, referer, cookie, *, media=False, rng=None, stream=False, imp=False):
     h = {
         "User-Agent": ENG_UA,
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
@@ -5645,7 +5741,7 @@ def eng_fetch(url, referer, cookie, *, media=False, rng=None, stream=False):
         h["Range"] = rng
     timeout = _ENG_TIMEOUT_MEDIA if media else _ENG_TIMEOUT_PAGE
 
-    r = _eng_http(url, h, stream=stream, timeout=timeout)
+    r = _eng_http(url, h, stream=stream, timeout=timeout, imp=imp)
     # リダイレクトは 3 ホップまで追う（1 ホップだと中間リダイレクトで落ちる）
     for _ in range(3):
         loc = r.headers.get("location")
@@ -5656,7 +5752,7 @@ def eng_fetch(url, referer, cookie, *, media=False, rng=None, stream=False):
         except Exception:
             pass
         url = urllib.parse.urljoin(url, loc)
-        r = _eng_http(url, h, stream=stream, timeout=timeout)
+        r = _eng_http(url, h, stream=stream, timeout=timeout, imp=imp)
 
     if r.status >= 400:
         log.info("sub upstream %s %s (ref=%s)", r.status, url, referer[:60])
@@ -5896,6 +5992,7 @@ UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
 UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
 
 _uni_pc, _uni_lock = {}, threading.Lock()
+_uni_last_diag = {}
 _uni_live = {}
 _uni_skip = {}
 _uni_pf_inflight, _uni_pf_lock = set(), threading.Lock()
@@ -5925,7 +6022,7 @@ def _uni_skipped(url):
     return bool(ts and time.time() - ts < 600)
 
 
-def _uni_resolve_bg(play_url):
+def _uni_resolve_bg(play_url, incoming_cookie=""):
     """画面を返した後に裏で解決を温めておく（キャッシュ＋プリフェッチ）。"""
     with _uni_lock:
         if play_url in _uni_resolving:
@@ -5934,7 +6031,7 @@ def _uni_resolve_bg(play_url):
 
     def run():
         try:
-            _uni_resolve_fresh(play_url)
+            _uni_resolve_fresh(play_url, incoming_cookie)
         except Exception:
             pass
         finally:
@@ -6163,7 +6260,7 @@ def _uni_prefetch(ent, start, count):
         threading.Thread(target=_uni_prefetch_one, args=(ent, u), daemon=True).start()
 
 
-def _uni_resolve(play_url):
+def _uni_resolve(play_url, incoming_cookie=""):
     with _uni_lock:
         ent = _uni_pc.get(play_url)
         if ent and time.time() < ent["exp"]:
@@ -6179,10 +6276,10 @@ def _uni_resolve(play_url):
                     return ent
                 if play_url not in _uni_resolving:
                     break
-    return _uni_resolve_fresh(play_url)
+    return _uni_resolve_fresh(play_url, incoming_cookie)
 
 
-def _uni_resolve_fresh(play_url):
+def _uni_resolve_fresh(play_url, incoming_cookie=""):
     with _uni_lock:
         ent = _uni_pc.get(play_url)
         if ent and time.time() < ent["exp"]:
@@ -6195,13 +6292,25 @@ def _uni_resolve_fresh(play_url):
     if ent is None:
         ent, _ = _uni_resolve_once(play_url, eng_ck(force=True))
     if ent is None:
+        # Third attempt for hosts the plain resolve transport cannot
+        # pass (Cloudflare-fronted etc.): browser TLS impersonation
+        # plus the browser's own cookies for the play host (verification
+        # grants / cf_clearance live there, not in the mint jar).
+        host = urllib.parse.urlsplit(play_url).hostname or ""
+        jar2 = dict(cf_cookies_for(host) or {})
+        jar2.update(browser_cookies_for(host, incoming_cookie))
+        log.info("uni: resolve imp attempt: %s (browser ck=%s)", play_url, sorted(jar2))
+        ent, _ = _uni_resolve_once(
+            play_url, _uni_cookie_with(eng_ck(), jar2), imp=True
+        )
+    if ent is None:
         log.info("uni: resolve failed: %s", play_url)
     else:
         log.info("uni: resolve ok: %s", play_url)
     return ent
 
 
-def _uni_resolve_once(play_url, cookie):
+def _uni_resolve_once(play_url, cookie, imp=False):
     p = urllib.parse.urlsplit(play_url)
     if p.scheme not in ("http", "https") or not p.hostname:
         return None, False
@@ -6214,7 +6323,7 @@ def _uni_resolve_once(play_url, cookie):
     gate_hit = False
     play_st = None
     try:
-        r, g0 = eng_fetch(play_url, origin + "/", state["ck"])
+        r, g0 = eng_fetch(play_url, origin + "/", state["ck"], imp=imp)
         play_st = r.status_code
         _new = _uni_jar_absorb(r, jar)
         if _new:
@@ -6244,7 +6353,7 @@ def _uni_resolve_once(play_url, cookie):
         tried.add(u)
         for _try in range(2):
             try:
-                rp, g = eng_fetch(u, ref, state["ck"], media=True)
+                rp, g = eng_fetch(u, ref, state["ck"], media=True, imp=imp)
             except Exception:
                 return None
             _new = _uni_jar_absorb(rp, jar)
@@ -6304,7 +6413,7 @@ def _uni_resolve_once(play_url, cookie):
                         f"/nid/{nid}/sid/{s}"
                     )
                     try:
-                        ri, g = eng_fetch(ifr, ref_url, state["ck"])
+                        ri, g = eng_fetch(ifr, ref_url, state["ck"], imp=imp)
                     except Exception as e:
                         log.info("uni: iframe sid=%s exc=%s", s, type(e).__name__)
                         continue
@@ -6362,7 +6471,7 @@ def _uni_resolve_once(play_url, cookie):
                     continue
                 alt = f"{origin}/vodplay/{vid}-{s}-{ep}/"
                 try:
-                    ra, g = eng_fetch(alt, origin + "/", state["ck"])
+                    ra, g = eng_fetch(alt, origin + "/", state["ck"], imp=imp)
                 except Exception:
                     continue
                 _new = _uni_jar_absorb(ra, jar)
@@ -6383,6 +6492,9 @@ def _uni_resolve_once(play_url, cookie):
                     cand, ref = u2, alt
                     break
 
+    _uni_last_diag[play_url] = (
+        f"play_st={play_st} cfg={bool(cfg)} gate={gate_hit} imp={imp}"
+    )
     if text is None or not cand:
         log.info("uni: attempt end: not found (gate=%s)", gate_hit)
         return None, gate_hit
@@ -6547,7 +6659,7 @@ def uni_watch():
         if hit and time.time() < hit["exp"]:
             ent = hit
     if ent is None:
-        _uni_resolve_bg(play_url)
+        _uni_resolve_bg(play_url, request.headers.get("Cookie") or "")
         ent = {"title": None}
     return Response(
         _uni_player_html(play_url, ent), content_type="text/html; charset=utf-8"
@@ -6572,10 +6684,12 @@ def uni_m3u8():
     if request.args.get("retry"):
         with _uni_lock:
             _uni_pc.pop(play_url, None)
-    ent = _uni_resolve(play_url)
+    ent = _uni_resolve(play_url, request.headers.get("Cookie") or "")
     if not ent:
         log.info("uni: m3u8 502: %s", play_url)
-        return Response("resolve failed", status=502)
+        diag = _uni_last_diag.get(play_url)
+        body = f"resolve failed ({diag})" if diag else "resolve failed"
+        return Response(body, status=502)
     live = "#EXT-X-ENDLIST" not in ent["text"]
     h = {"Cache-Control": "no-store" if live else "public, max-age=60"}
     return Response(ent["body"], 200, h, mimetype="application/vnd.apple.mpegurl")
