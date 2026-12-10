@@ -4520,6 +4520,12 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         target_url = unwrapped
         parsed_path = urlparse(target_url)
 
+    _normalized = _uni_normalize_play_url(target_url)
+    if _normalized != target_url:
+        log.info("uni: normalize doubled play url: %s -> %s", target_url, _normalized)
+        target_url = _normalized
+        parsed_path = urlparse(target_url)
+
     if path_style:
         log.info(
             "path-style: %s -> %s (ref=%s)",
@@ -6001,6 +6007,37 @@ _UNI_PLAY_RE = re.compile(r"/vod/play/id/(\d+)/sid/(\d+)/nid/(\d+)", re.I)
 _uni_resolving = set()
 
 
+_UNI_PLAY_TAIL_RE = re.compile(
+    r"/vod/play/id/\d+/sid/\d+/nid/\d+(?:\.html)?$", re.I
+)
+
+
+def _uni_normalize_play_url(url):
+    """Collapse a doubled maccms play path back to the real play URL.
+
+    Sites that resolve relative links against <base href> can still
+    produce /index.php/vod/detail/id/index.php/vod/play/... when the
+    link is built by page JS (server-side rewriting never sees it, and
+    the <base> tag itself is stripped). That URL 404s upstream and the
+    unified player reports resolve failed. The doubled form is never
+    a legitimate URL, so rewriting it is always safe.
+    """
+    try:
+        p = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return url
+    m = _UNI_PLAY_TAIL_RE.search(p.path or "")
+    if not m:
+        return url
+    prefix = (p.path or "")[: m.start()]
+    if "/vod/detail/" not in prefix:
+        return url
+    new_path = ("/index.php" if prefix.endswith("index.php") else "") + (
+        p.path or ""
+    )[m.start():]
+    return urllib.parse.urlunsplit((p.scheme, p.netloc, new_path, p.query, ""))
+
+
 def _uni_pattern_match(url):
     """maccms10 再生ページURL（…/vod/play/id/…/sid/…/nid/…）なら (id, sid, nid)。"""
     try:
@@ -6647,7 +6684,7 @@ def _uni_add_button(soup, page_url):
 
 @app.route("/__relay/u_watch")
 def uni_watch():
-    play_url = eng_arg("u")
+    play_url = _uni_normalize_play_url(eng_arg("u"))
     if not play_url:
         return Response("bad args", status=400)
     log.info("uni: watch open: %s", play_url)
@@ -6678,7 +6715,7 @@ def uni_off():
 
 @app.route("/__relay/u_m3u8")
 def uni_m3u8():
-    play_url = eng_arg("u")
+    play_url = _uni_normalize_play_url(eng_arg("u"))
     if not play_url:
         return Response("bad args", status=400)
     if request.args.get("retry"):
