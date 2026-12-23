@@ -2569,7 +2569,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=41"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=42"{attrs}></script>'
     )
 
 
@@ -2603,7 +2603,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=41"
+    ext["src"] = "/__relay/protect.js?v=42"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4492,6 +4492,23 @@ def append_query_params(url, params):
 @app.route("/go", methods=["GET", "POST"])
 def redirect_form():
     query_target = request.args.get("_proxy_target") or request.args.get("url", "")
+    if query_target and request.method == "POST":
+        # ★ 本文は生のまま素通しする。先に request.form を触ると
+        # multipart のストリームが消費され、get_data() が空になって
+        # フィールド dict + 元の multipart Content-Type（boundary付き）
+        # という壊れた組み合わせで上流へ送られていた。PHP 等は
+        # フィールドを一切読めず、CSRF トークン欠落で 419 になる
+        # （ログイン/登録の FormData POST で顕在化）。
+        url = normalize_input_url(query_target)
+        _auto_eng_base(url)
+        raw_body = request.get_data(cache=True)
+        if raw_body:
+            return proxy(
+                url,
+                upstream_data=raw_body,
+                upstream_content_type=request.headers.get("Content-Type"),
+            )
+        return proxy(url, upstream_data=b"")
     form_target = request.form.get("_proxy_target") or request.form.get("url", "")
     raw = query_target or form_target
     if not raw:
@@ -4514,22 +4531,12 @@ def redirect_form():
             upstream_content_type=request.headers.get("Content-Type"),
         )
 
-    if not query_target:
-        encoded_form = urlencode(forwarded, doseq=True).encode("utf-8")
-        return proxy(
-            url,
-            upstream_data=encoded_form,
-            upstream_content_type="application/x-www-form-urlencoded",
-        )
-
-    raw_body = request.get_data(cache=True)
-    if raw_body:
-        return proxy(
-            url,
-            upstream_data=raw_body,
-            upstream_content_type=request.headers.get("Content-Type"),
-        )
-    return proxy(url, upstream_data=forwarded)
+    encoded_form = urlencode(forwarded, doseq=True).encode("utf-8")
+    return proxy(
+        url,
+        upstream_data=encoded_form,
+        upstream_content_type="application/x-www-form-urlencoded",
+    )
 
 
 @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
