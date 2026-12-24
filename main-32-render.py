@@ -2854,7 +2854,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=49"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=50"{attrs}></script>'
     )
 
 
@@ -2888,7 +2888,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=49"
+    ext["src"] = "/__relay/protect.js?v=50"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4444,7 +4444,7 @@ def relay_find():
     def _fetch(label, use_requests=False, proxies="default"):
         kwargs = dict(
             impersonate=CF_IMPERSONATE,
-            timeout=(CONNECT_TIMEOUT, 20),
+            timeout=(4, 10),
             verify=UPSTREAM_VERIFY,
             accept_encoding=ACCEPT_ENCODING,
         )
@@ -4456,7 +4456,7 @@ def relay_find():
             if use_requests:
                 r = requests.get(
                     search_url,
-                    timeout=20,
+                    timeout=(4, 10),
                     verify=UPSTREAM_VERIFY,
                     proxies={"http": None, "https": None},
                 )
@@ -4471,11 +4471,30 @@ def relay_find():
             return ""
         return _find_detail_id(body.decode("utf-8", errors="replace"), wd)
 
-    detail_id = _fetch("warp")
-    if not detail_id:
-        detail_id = _fetch("direct", proxies="none")
-    if not detail_id:
-        detail_id = _fetch("requests", use_requests=True)
+    # 3経路を並列に投げ、最初に当たったものを採用する。
+    # 直列だと1経路20秒×3で読み込みが止まって見えるため (main-50)。
+    detail_id = ""
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [
+            pool.submit(_fetch, "warp"),
+            pool.submit(_fetch, "direct", proxies="none"),
+            pool.submit(_fetch, "requests", use_requests=True),
+        ]
+        try:
+            for fut in as_completed(futs, timeout=15):
+                try:
+                    got = fut.result()
+                except Exception:
+                    got = ""
+                if got:
+                    detail_id = got
+                    break
+        except FuturesTimeout:
+            pass
+    finally:
+        # 遅い経路の完了を待たずに返す (待つと並列化の意味が無い)
+        pool.shutdown(wait=False)
     log.info("find: wd=%s -> id=%s tries=%s", wd[:40], detail_id or "-", tries)
     if detail_id:
         detail_url = f"{origin}/voddetail/{detail_id}/"
