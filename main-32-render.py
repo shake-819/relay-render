@@ -2854,7 +2854,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=50"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=51"{attrs}></script>'
     )
 
 
@@ -2888,7 +2888,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=50"
+    ext["src"] = "/__relay/protect.js?v=51"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4500,7 +4500,9 @@ def relay_find():
         detail_url = f"{origin}/voddetail/{detail_id}/"
 
     if detail_url:
-        go = "/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
+        go = ("/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
+              if globals().get("UNI_DIRECT_DETAIL")
+              else "/go?url=" + quote(detail_url, safe=""))
         with _find_cache_lock:
             _find_cache[cache_key] = go
         return redirect(go, code=302)
@@ -4912,7 +4914,7 @@ def _nav_recovery_url(ref_url, *candidate_urls):
             if re.fullmatch(r"\d{1,12}", val):
                 detail = f"{origin}/voddetail/{val}/"
                 if detail not in candidate_urls:
-                    return "/__relay/u_direct?u=" + urllib.parse.quote(eng_b64e(detail), safe="")
+                    return "/go?url=" + urllib.parse.quote(detail, safe="")
         for key in ("wd", "title", "name", "keyword", "q"):
             val = str(params.get(key) or "").strip()
             if 4 <= len(val) <= 100 and not val.startswith(("http://", "https://")):
@@ -6670,7 +6672,7 @@ UNI_PLAYER = os.environ.get("UNI_PLAYER", "1").strip() != "0"
 UNI_BUTTON = os.environ.get("UNI_BUTTON", "1").strip() != "0"
 UNI_PATTERN = os.environ.get("UNI_PATTERN", "1").strip() != "0"
 # 詳細リンクのクリックで詳細ページを飛ばし、最初の再生へ直行する
-UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "1").strip() != "0"
+UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "0").strip() == "1"
 UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
 UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
 
