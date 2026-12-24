@@ -1615,7 +1615,8 @@ _PROTECT_JS = r"""
                 var h = root.querySelector('h1, h2, h3, h4, .title, [class*="title"], [class*="name"]');
                 if (h) label = (h.textContent || '').trim();
             }
-            if (!label && img && root.textContent) {
+            if (!label && img && root.textContent &&
+                root.querySelectorAll && root.querySelectorAll('img').length === 1) {
                 // サムネ付きカードの本文先頭行をタイトル候補にする
                 var lines = String(root.textContent).split(/\n+/);
                 for (var li = 0; li < lines.length; li++) {
@@ -1630,6 +1631,11 @@ _PROTECT_JS = r"""
             label = label.replace(/\s+/g, ' ').trim();
             if (label.length < 4 || label.length > 100) return '';
             if (/^(広告|pr|banner|click|ad)$/i.test(label)) return '';
+            // セクション見出し (例: 视频一区更多) を作品タイトルと誤認しない
+            if (label.length <= 12 &&
+                /(更多|视频|推荐|热门|最新|分类|专区|一区|二区|三区|四区|五区|首页|登录|注册|搜索|排行榜|专题|更新)/.test(label)) {
+                return '';
+            }
             return label;
         } catch(e) { return ''; }
     }
@@ -1663,13 +1669,13 @@ _PROTECT_JS = r"""
                     var tag = String(cur.tagName || '').toLowerCase();
                     if (tag === 'body' || tag === 'html') break;
                     if (cur.querySelectorAll) {
-                        if (!label) {
+                        var anchors = cur.querySelectorAll('a[href]');
+                        if (!label && anchors.length <= 12) {
                             var lb0 = _pgCardLabel(cur);
                             if (lb0 && cur.querySelector && cur.querySelector('img')) {
                                 label = lb0; labelRoot = cur;
                             }
                         }
-                        var anchors = cur.querySelectorAll('a[href]');
                         if (anchors.length > 12) {
                             // 広すぎる容器では、タイトルが一致する詳細リンクだけ拾う
                             if (label) {
@@ -2848,7 +2854,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=48"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=49"{attrs}></script>'
     )
 
 
@@ -2882,7 +2888,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=48"
+    ext["src"] = "/__relay/protect.js?v=49"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
