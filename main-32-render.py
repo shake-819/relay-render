@@ -1173,6 +1173,7 @@ _PROTECT_JS = r"""
     var _POPUP_BLOCK_VOID = !!__CFG.popupBlockVoid;
     var _POPUP_BLOCK_EXTERNAL = !!__CFG.popupBlockExternal;
     var _POPUP_ALLOW = __CFG.popupAllow || [];
+    var _UNI_DIRECT = !!__CFG.uniDirect;
     var _HEARTBEAT_MS = 3000;
     var _PROXY_ORIGIN = '';
     try { _PROXY_ORIGIN = location.origin; } catch(e) {}
@@ -1426,6 +1427,8 @@ _PROTECT_JS = r"""
             } catch(e) {}
             _pgIntent = {
                 t: Date.now(),
+                x: (ev && typeof ev.clientX === 'number') ? ev.clientX : null,
+                y: (ev && typeof ev.clientY === 'number') ? ev.clientY : null,
                 el: el || null,
                 anchor: a || null,
                 url: url,
@@ -1572,6 +1575,23 @@ _PROTECT_JS = r"""
         _trace('popup-guard:' + _POPUP_GUARD, kind + ' ' + String(rawUrl).slice(0, 160));
         _pgSend(kind, rawUrl, _pgIntentInfo());
     }
+    function _pgB64Url(text) {
+        try {
+            return btoa(unescape(encodeURIComponent(text)))
+                .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        } catch(e) { return ''; }
+    }
+    var _PG_DETAIL_RE = /\/(?:voddetail\/\d+|vod\/detail\/id\/\d+)/i;
+    function _pgDirectUrl(innerUrl) {
+        // 詳細ページ行きを、詳細を飛ばして再生へ直行する経路へ替える
+        if (!_UNI_DIRECT || !innerUrl) return '';
+        try {
+            var u = _pgResolve(innerUrl);
+            if (!u || !_PG_DETAIL_RE.test(u.pathname || '')) return '';
+            var enc = _pgB64Url(u.href);
+            return enc ? '/__relay/u_direct?u=' + encodeURIComponent(enc) : '';
+        } catch(e) { return ''; }
+    }
     // ---- 外部遷移ブロック後の「正しい遷移先」への寄せ ----
     // 広告アンカー自体がカードを覆っている / カードの行き先が外部に
     // 差し替わっている場合、止めるだけでは動画に辿り着けない。
@@ -1582,15 +1602,30 @@ _PROTECT_JS = r"""
     var _PG_VOD_LINK_RE = /\/(?:voddetail\/\d+|vodplay\/\d+-\d+-\d+|vod\/play\/id\/\d+|vod\/detail\/id\/\d+)/i;
     function _pgCardLabel(root) {
         try {
-            var img = root.querySelector ? root.querySelector('img[alt], img[title]') : null;
+            var img = root.querySelector ? root.querySelector('img') : null;
             var label = '';
-            if (img) label = (img.getAttribute('alt') || img.getAttribute('title') || '').trim();
+            if (img) {
+                label = (img.getAttribute('alt') || img.getAttribute('title') ||
+                         img.getAttribute('data-alt') || img.getAttribute('data-title') || '').trim();
+            }
             if (!label && root.getAttribute) {
                 label = (root.getAttribute('title') || root.getAttribute('data-title') || '').trim();
             }
             if (!label && root.querySelector) {
-                var h = root.querySelector('h1, h2, h3, h4, .title, [class*="title"]');
+                var h = root.querySelector('h1, h2, h3, h4, .title, [class*="title"], [class*="name"]');
                 if (h) label = (h.textContent || '').trim();
+            }
+            if (!label && img && root.textContent) {
+                // サムネ付きカードの本文先頭行をタイトル候補にする
+                var lines = String(root.textContent).split(/\n+/);
+                for (var li = 0; li < lines.length; li++) {
+                    var line = lines[li].replace(/\s+/g, ' ').trim();
+                    if (line.length >= 4 && line.length <= 100 &&
+                        !/^(再生|詳細|広告|pr|hd|更新|\d+)$/i.test(line)) {
+                        label = line;
+                        break;
+                    }
+                }
             }
             label = label.replace(/\s+/g, ' ').trim();
             if (label.length < 4 || label.length > 100) return '';
@@ -1616,7 +1651,7 @@ _PROTECT_JS = r"""
             if (_pgIntent && _pgIntent.url) {
                 var iu = _pgResolve(_pgIntent.url);
                 if (iu && _pgSameSite(iu.hostname.toLowerCase())) {
-                    return _pgIntent.url;
+                    return _pgDirectUrl(_pgIntent.url) || _pgIntent.url;
                 }
             }
             var onDetail = /\/voddetail\//i.test(_BASE || '');
@@ -1628,8 +1663,33 @@ _PROTECT_JS = r"""
                     var tag = String(cur.tagName || '').toLowerCase();
                     if (tag === 'body' || tag === 'html') break;
                     if (cur.querySelectorAll) {
+                        if (!label) {
+                            var lb0 = _pgCardLabel(cur);
+                            if (lb0 && cur.querySelector && cur.querySelector('img')) {
+                                label = lb0; labelRoot = cur;
+                            }
+                        }
                         var anchors = cur.querySelectorAll('a[href]');
-                        if (anchors.length > 12) break;  // 広すぎる容器は別カードを掴む
+                        if (anchors.length > 12) {
+                            // 広すぎる容器では、タイトルが一致する詳細リンクだけ拾う
+                            if (label) {
+                                for (var bi = 0; bi < anchors.length; bi++) {
+                                    var bc = anchors[bi];
+                                    if (blockedA && bc === blockedA) continue;
+                                    var bu = _pgResolve(bc.href);
+                                    if (!bu || !_pgSameSite(bu.hostname.toLowerCase())) continue;
+                                    if (!_PG_VOD_LINK_RE.test(bu.pathname || '')) continue;
+                                    var bimg = bc.querySelector ? bc.querySelector('img') : null;
+                                    var btext = ((bc.textContent || '') + ' ' +
+                                        (bimg ? (bimg.getAttribute('alt') || '') : '')).trim();
+                                    if (btext && (btext.indexOf(label) !== -1 ||
+                                                  label.indexOf(btext) !== -1)) {
+                                        return _pgDirectUrl(bc.href) || bc.href;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         var detail = '', play = '', find = '';
                         for (var ai = 0; ai < anchors.length; ai++) {
                             var cand = anchors[ai];
@@ -1643,7 +1703,8 @@ _PROTECT_JS = r"""
                             else detail = detail || cand.href;
                         }
                         var hit = onDetail ? (play || detail) : (detail || play);
-                        if (hit || find) return hit || find;
+                        if (hit) return _pgDirectUrl(hit) || hit;
+                        if (find) return find;
                         if (!label) {
                             var lb = _pgCardLabel(cur);
                             if (lb && cur.querySelector && cur.querySelector('img')) {
@@ -1679,8 +1740,16 @@ _PROTECT_JS = r"""
         // ときだけ正しい遷移先へ寄せる (二重遷移を避ける)。
         try {
             if (!_pgIntent || _pgIntent.recovered) return;
-            if (Date.now() - _pgIntent.t > 3000) return;
+            if (Date.now() - _pgIntent.t > 15000) return;
             var starts = [_pgIntent.el, _pgIntent.anchor];
+            try {
+                if (document.elementsFromPoint && _pgIntent.x !== null) {
+                    var stack = document.elementsFromPoint(_pgIntent.x, _pgIntent.y) || [];
+                    for (var ei = 0; ei < stack.length && ei < 6; ei++) {
+                        starts.push(stack[ei]);
+                    }
+                }
+            } catch(e) {}
             setTimeout(function() {
                 try {
                     var url = _pgRecoverTarget(starts, null);
@@ -1788,6 +1857,20 @@ _PROTECT_JS = r"""
                     u.pathname.indexOf('/__relay/') === 0) return;
             } catch(e) {}
             if (_POPUP_ALLOW.indexOf(host) !== -1 || _pgSameSite(host)) {
+                // 詳細ページ行きの実クリックは、詳細を飛ばして再生へ直行
+                // (サーバ側で詳細を先読みして最初の再生リンクを取る)。
+                // 修飾キー付きクリックは詳細を開く逃げ道として素通し。
+                if (_UNI_DIRECT && ev.isTrusted && !ev.ctrlKey && !ev.metaKey &&
+                    !ev.shiftKey && !ev.altKey) {
+                    var direct = _pgDirectUrl(u.href);
+                    if (direct) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        ev.stopImmediatePropagation();
+                        _pgSameFrameGo(direct, 'detail-direct');
+                        return;
+                    }
+                }
                 // 許可ホスト/同一サイトでも _blank のままだと実タブが開く
                 // ので、同一フレーム変換が有効ならそちらへ寄せる
                 if (tgt === '_blank' && _POPUP_SAME_FRAME && _POPUP_GUARD === 'block') {
@@ -1869,6 +1952,48 @@ _PROTECT_JS = r"""
         } catch(e) {}
     }
     try { window.addEventListener('click', _pgAnchorGuard, true); } catch(e) {}
+    // リンクでないカード (div) のクリックに広告遷移だけが仕込まれて
+    // いると、ブロック後に何も起きず「押しても動かない」になる。
+    // 実クリック後しばらく遷移が起きなければ、押したカードから
+    // 正しい遷移先を特定して直接動画へ寄せる。
+    var _pgClickFallbackTimer = null;
+    try {
+        window.addEventListener('click', function(ev) {
+            try {
+                if (_POPUP_GUARD !== 'block' || !ev.isTrusted) return;
+                if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+                var el = ev.target;
+                if (!el || !el.closest) return;
+                if (el.closest('a[href], button, input, select, textarea, label, form, header, nav, footer')) return;
+                var starts = [el];
+                try {
+                    if (document.elementsFromPoint &&
+                        typeof ev.clientX === 'number') {
+                        var stack = document.elementsFromPoint(ev.clientX, ev.clientY) || [];
+                        for (var ei = 0; ei < stack.length && ei < 6; ei++) {
+                            starts.push(stack[ei]);
+                        }
+                    }
+                } catch(e) {}
+                var target = _pgRecoverTarget(starts, null);
+                if (!target) {
+                    _pgSend('click-recover-none', String(el.tagName || '?').toLowerCase());
+                    return;
+                }
+                var intent = _pgIntent;
+                var hrefAtClick = String(location.href);
+                if (_pgClickFallbackTimer) clearTimeout(_pgClickFallbackTimer);
+                _pgClickFallbackTimer = setTimeout(function() {
+                    try {
+                        if (String(location.href) !== hrefAtClick) return;
+                        if (intent && intent.recovered) return;
+                        if (_pgIntent !== intent) return;
+                        _pgGoRecover(target, 'click-recover');
+                    } catch(e) {}
+                }, 700);
+            } catch(e) {}
+        }, true);
+    } catch(e) {}
     // form の合成 submit（target=_blank）も同じ扱いにする
     try {
         window.addEventListener('submit', function(ev) {
@@ -2708,6 +2833,7 @@ def build_protect_script(base_url, is_challenge=False, is_top_doc=False, doc_bas
         "popupBlockVoid": POPUP_GUARD_BLOCK_VOID,
         "popupBlockExternal": POPUP_GUARD_BLOCK_EXTERNAL,
         "popupAllow": sorted(POPUP_GUARD_ALLOW_HOSTS),
+        "uniDirect": bool(globals().get("UNI_DIRECT_DETAIL", True)),
     }
     return (
         "window.__RELAY_CFG = "
@@ -2722,7 +2848,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=46"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=48"{attrs}></script>'
     )
 
 
@@ -2756,7 +2882,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=46"
+    ext["src"] = "/__relay/protect.js?v=48"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4349,7 +4475,7 @@ def relay_find():
         detail_url = f"{origin}/voddetail/{detail_id}/"
 
     if detail_url:
-        go = "/go?url=" + quote(detail_url, safe="")
+        go = "/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
         with _find_cache_lock:
             _find_cache[cache_key] = go
         return redirect(go, code=302)
@@ -4423,6 +4549,7 @@ def relay_status():
             "popup_guard_block_external": POPUP_GUARD_BLOCK_EXTERNAL,
             "promo_card_rescue": PROMO_CARD_RESCUE,
             "uni_player": UNI_PLAYER,
+            "uni_direct_detail": globals().get("UNI_DIRECT_DETAIL", True),
             "eng_base": ENG_BASE,
             "popup_guard_allow_hosts": sorted(POPUP_GUARD_ALLOW_HOSTS),
             "connect_timeout": CONNECT_TIMEOUT,
@@ -4760,7 +4887,7 @@ def _nav_recovery_url(ref_url, *candidate_urls):
             if re.fullmatch(r"\d{1,12}", val):
                 detail = f"{origin}/voddetail/{val}/"
                 if detail not in candidate_urls:
-                    return "/go?url=" + urllib.parse.quote(detail, safe="")
+                    return "/__relay/u_direct?u=" + urllib.parse.quote(eng_b64e(detail), safe="")
         for key in ("wd", "title", "name", "keyword", "q"):
             val = str(params.get(key) or "").strip()
             if 4 <= len(val) <= 100 and not val.startswith(("http://", "https://")):
@@ -5014,6 +5141,23 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         log.info("uni: pattern-first switch: %s", safe_target_url)
         return redirect(
             "/__relay/u_watch?u=" + urllib.parse.quote(eng_b64e(target_url), safe="")
+        )
+
+    # 詳細ページ行きのページ内遷移は、詳細を飛ばして再生へ直行する
+    # (クライアント側で拾えなかった location 遷移・合成クリック用)。
+    # ホームからの直接入力と u_direct からのフォールバックは素通し。
+    if (
+        UNI_PLAYER
+        and UNI_DIRECT_DETAIL
+        and request.method == "GET"
+        and not wants_range
+        and _uni_detail_id(target_url)
+        and _actual_page_referer(incoming_referer, referer_page_url)
+    ):
+        log.info("uni: detail-direct switch: %s", safe_target_url)
+        return redirect(
+            "/__relay/u_direct?u="
+            + urllib.parse.quote(eng_b64e(target_url), safe="")
         )
 
     # ページ内から始まった外部ホストへのトップ遷移は取得前に止める
@@ -6500,6 +6644,8 @@ def _eng_key_url(ent):
 UNI_PLAYER = os.environ.get("UNI_PLAYER", "1").strip() != "0"
 UNI_BUTTON = os.environ.get("UNI_BUTTON", "1").strip() != "0"
 UNI_PATTERN = os.environ.get("UNI_PATTERN", "1").strip() != "0"
+# 詳細リンクのクリックで詳細ページを飛ばし、最初の再生へ直行する
+UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "1").strip() != "0"
 UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
 UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
 
@@ -7252,6 +7398,87 @@ def uni_watch():
         ent = {"title": None}
     return Response(
         _uni_player_html(play_url, ent), content_type="text/html; charset=utf-8"
+    )
+
+
+_UNI_DETAIL_RE = re.compile(r"/(?:voddetail/(\d+)|vod/detail/id/(\d+))", re.I)
+_uni_direct_cache = {}
+
+
+def _uni_detail_id(url):
+    try:
+        p = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    m = _UNI_DETAIL_RE.search(p.path or "")
+    return (m.group(1) or m.group(2)) if m else ""
+
+
+def _uni_first_play_url(html_text, detail_url):
+    """詳細ページHTMLから、同じ作品IDの最初の再生リンクを取る。
+
+    話数1・src最小を優先し、無ければ出現順の先頭。関連作品の
+    再生リンク (別ID) は拾わない。
+    """
+    detail_id = _uni_detail_id(detail_url)
+    if not detail_id:
+        return ""
+    cands = []
+    for raw in re.findall(r"""href\s*=\s*["']([^"']+)["']""", html_text or "", re.I):
+        href = raw.replace("&amp;", "&").strip()
+        if not href or href.startswith(("javascript:", "#")):
+            continue
+        absu = urllib.parse.urljoin(detail_url, href)
+        hit = _uni_pattern_match(_uni_normalize_play_url(absu))
+        if hit and str(hit[0]) == detail_id:
+            cands.append((hit[2], hit[1], len(cands), _uni_normalize_play_url(absu)))
+    if not cands:
+        return ""
+    cands.sort()
+    return cands[0][3]
+
+
+@app.route("/__relay/u_direct")
+def uni_direct():
+    """詳細ページを先読みして最初の再生リンクを取り、再生へ直行する。
+
+    詳細ページ自体は表示しない。再生リンクが取れなければ詳細ページへ
+    フォールバックする (u_direct 経由の Referer は素通しなので
+    ループしない)。
+    """
+    detail_url = eng_arg("u")
+    if not detail_url or not _uni_detail_id(detail_url):
+        return Response("bad args", status=400)
+    play_url = ""
+    with _uni_lock:
+        hit = _uni_direct_cache.get(detail_url)
+        if hit and time.time() < hit[1]:
+            play_url = hit[0]
+    if not play_url:
+        try:
+            origin = "{0.scheme}://{0.netloc}/".format(
+                urllib.parse.urlsplit(detail_url)
+            )
+            resp, _gate = eng_fetch(
+                detail_url,
+                origin,
+                request.headers.get("Cookie") or eng_ck(),
+            )
+            if resp.status_code == 200:
+                play_url = _uni_first_play_url(resp.text, detail_url)
+        except Exception as exc:
+            log.info("uni: direct fetch failed: %s", type(exc).__name__)
+    if not play_url:
+        log.info("uni: direct fallback to detail: %s", detail_url)
+        return redirect("/go?url=" + urllib.parse.quote(detail_url, safe=""))
+    with _uni_lock:
+        _uni_direct_cache[detail_url] = (play_url, time.time() + 600)
+    log.info("uni: direct %s -> %s", detail_url, play_url)
+    _uni_resolve_bg(play_url, request.headers.get("Cookie") or "")
+    return redirect(
+        "/__relay/u_watch?u=" + urllib.parse.quote(eng_b64e(play_url), safe="")
     )
 
 
