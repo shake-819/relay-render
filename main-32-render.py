@@ -796,6 +796,28 @@ def cf_entry_for(host):
     return None
 
 
+_COOKIE_NAME_OK = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
+
+
+def _clean_cookies(cookies):
+    """URLを名前したクッキー等、不正な名前/値を落とす。
+
+    サイトが再生位置などを URL名クッキーで保存することがあり、
+    それをそのまま Cookie ヘッダで送り返すと上流が 520 を返す
+    ことがある (main-52)。
+    """
+    out = {}
+    for k, v in (cookies or {}).items():
+        k = str(k).strip()
+        v = str(v)
+        if not _COOKIE_NAME_OK.match(k):
+            continue
+        if len(v) > 4096 or any(c in v for c in ";\r\n"):
+            continue
+        out[k] = v
+    return out
+
+
 def cf_cookies_for(host):
     entry = cf_entry_for(host)
     return entry["cookies"] if entry else {}
@@ -831,19 +853,19 @@ def store_clearance(host, cookies, fp, source, ttl, replace=False):
             and time.time() - entry.get("ts", 0) < CF_TTL
             else None
         )
-        incoming = {str(k): str(v) for k, v in (cookies or {}).items()}
+        incoming = _clean_cookies(cookies)
         if replace:
             # ブラウザの document.cookie は「今そこにある全部」なので、
             # 送られてこなかったものは削除されたとみなす。
             # ただし CF 系はレスポンスから拾った直後の可能性があるので残す。
             merged = {
                 k: v
-                for k, v in (entry.get("cookies") or {}).items()
+                for k, v in _clean_cookies(entry.get("cookies")).items()
                 if k.startswith("cf_") or k == "__cf_bm"
             }
             merged.update(incoming)
         else:
-            merged = dict(entry.get("cookies") or {})
+            merged = _clean_cookies(entry.get("cookies"))
             merged.update(incoming)
         _cf_store[host] = {
             "cookies": merged,
@@ -2854,7 +2876,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=51"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=52"{attrs}></script>'
     )
 
 
@@ -2888,7 +2910,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=51"
+    ext["src"] = "/__relay/protect.js?v=52"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -3170,6 +3192,33 @@ def do_request(us, method, url, headers, data, timeout, stream, impersonate):
                 impersonate,
                 direct=used_direct,
             )
+            if (
+                not image
+                and method in ("GET", "HEAD")
+                and resp.status_code in (502, 503, 504, 520, 521, 522, 523, 524)
+                and attempt < budget
+            ):
+                # 上流CFの520等は経路依存のことがある。プロキシ⇔直接を
+                # 切り替えて一度だけやり直す (main-52)。
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                _host_fail(host)
+                if upstream_proxy_map():
+                    used_direct = not used_direct
+                delay = RETRY_BACKOFF * attempt + random.uniform(0, 0.3)
+                log.info(
+                    "upstream %d retry %d/%d %s direct=%s in %.1fs",
+                    resp.status_code,
+                    attempt,
+                    budget - 1,
+                    host,
+                    used_direct,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
             if image and resp.status_code in IMAGE_RETRY_STATUS and attempt < budget:
                 try:
                     resp.close()
@@ -4632,7 +4681,7 @@ def relay_harvest():
 
     clean = {
         str(k): str(v)
-        for k, v in merged.items()
+        for k, v in _clean_cookies(merged).items()
         if k
         and str(v) != ""
         and not str(k).startswith("relay_")
