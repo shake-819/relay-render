@@ -2880,7 +2880,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=56"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=57"{attrs}></script>'
     )
 
 
@@ -2914,7 +2914,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=56"
+    ext["src"] = "/__relay/protect.js?v=57"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -3786,6 +3786,31 @@ def detect_next_page_url(soup, base_url):
 
 
 # ============ HTML 書き換え ============
+_MODULE_SPEC_RE = re.compile(
+    r"(\bimport\s*\(\s*|\bfrom\s+|\bimport\s+)"
+    r"([\"'`])((?:\.{1,2}/|/)[^\"'`\s]+)\2"
+)
+
+
+def rewrite_module_imports(text, base_url):
+    """ESモジュールの相対importをリレーURLへ書き換える (main-57)。
+
+    import("../lib/three.js") はブラウザがリレーオリジンのルート基準で
+    /lib/three.js に解決してしまい、元の /baka/lib/ が失われて404になる。
+    静的な文字列specifierだけを、元URL基準で解決して /go?url= にする。
+    """
+    if not text or "import" not in text:
+        return text
+
+    def _sub(m):
+        spec = m.group(3)
+        if spec.startswith("/go?") or spec.startswith("/__relay/"):
+            return m.group(0)
+        return m.group(1) + m.group(2) + make_proxy_url(spec, base_url) + m.group(2)
+
+    return _MODULE_SPEC_RE.sub(_sub, text)
+
+
 def rewrite_html_urls(soup, base_url):
     # Honor the document's <base href>: sites that declare one resolve
     # their relative links against it (usually the site root), NOT
@@ -4474,7 +4499,7 @@ def relay_status():
         }
     return jsonify(
         {
-            "build": "main-56",
+            "build": "main-57",
             "cf_impersonate": CF_IMPERSONATE,
             "accept_encoding": ACCEPT_ENCODING,
             "disable_sw": DISABLE_SW,
@@ -5745,6 +5770,15 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
 
             attach_protect_script(soup, effective_url, is_top_doc=is_top_document)
             soup = rewrite_html_urls(soup, effective_url)
+            for script_el in soup.find_all("script"):
+                if script_el.get("src"):
+                    continue
+                js_text = script_el.get_text()
+                if js_text and "import" in js_text:
+                    new_js = rewrite_module_imports(js_text, effective_url)
+                    if new_js != js_text:
+                        script_el.clear()
+                        script_el.append(new_js)
 
             if adsdk_site:
                 adsdk_node = soup.new_tag("script")
@@ -5937,6 +5971,11 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         target_path = urlparse(str(r.url or target_url)).path.lower()
         is_hls = "mpegurl" in r_ct.lower() or target_path.endswith(".m3u8")
         is_css = "text/css" in r_ct or target_path.endswith(".css")
+        is_js = (
+            "javascript" in r_ct.lower()
+            or "ecmascript" in r_ct.lower()
+            or target_path.endswith((".js", ".mjs"))
+        )
 
         if not is_hls and not is_css:
             response_headers = apply_cache_headers(
@@ -5958,6 +5997,25 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
                 ("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
             )
             return Response(manifest, status=r.status_code, headers=manifest_headers)
+
+        if is_js and r.status_code == 200:
+            if body_buf is None:
+                body_buf, _ = materialize_body(r, stream_mode)
+            enc = guess_charset_from_bytes(body_buf, r.headers)
+            try:
+                js_text = body_buf.decode(enc, errors="replace")
+            except LookupError:
+                js_text = body_buf.decode("utf-8", errors="replace")
+            js_text = rewrite_module_imports(js_text, str(r.url or target_url))
+            resp_headers_js = [
+                (k, v)
+                for k, v in response_headers
+                if k.lower() not in {"content-length", "content-encoding"}
+            ]
+            resp_headers_js.append(
+                ("Content-Type", "text/javascript; charset=utf-8")
+            )
+            return Response(js_text, status=r.status_code, headers=resp_headers_js)
 
         if is_css:
             if r.status_code == 304:
