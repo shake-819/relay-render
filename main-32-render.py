@@ -796,6 +796,28 @@ def cf_entry_for(host):
     return None
 
 
+_COOKIE_NAME_OK = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
+
+
+def _clean_cookies(cookies):
+    """URLを名前したクッキー等、不正な名前/値を落とす。
+
+    サイトが再生位置などを URL名クッキーで保存することがあり、
+    それをそのまま Cookie ヘッダで送り返すと上流が 520 を返す
+    ことがある (main-52)。
+    """
+    out = {}
+    for k, v in (cookies or {}).items():
+        k = str(k).strip()
+        v = str(v)
+        if not _COOKIE_NAME_OK.match(k):
+            continue
+        if len(v) > 4096 or any(c in v for c in ";\r\n"):
+            continue
+        out[k] = v
+    return out
+
+
 def cf_cookies_for(host):
     entry = cf_entry_for(host)
     return entry["cookies"] if entry else {}
@@ -831,19 +853,19 @@ def store_clearance(host, cookies, fp, source, ttl, replace=False):
             and time.time() - entry.get("ts", 0) < CF_TTL
             else None
         )
-        incoming = {str(k): str(v) for k, v in (cookies or {}).items()}
+        incoming = _clean_cookies(cookies)
         if replace:
             # ブラウザの document.cookie は「今そこにある全部」なので、
             # 送られてこなかったものは削除されたとみなす。
             # ただし CF 系はレスポンスから拾った直後の可能性があるので残す。
             merged = {
                 k: v
-                for k, v in (entry.get("cookies") or {}).items()
+                for k, v in _clean_cookies(entry.get("cookies")).items()
                 if k.startswith("cf_") or k == "__cf_bm"
             }
             merged.update(incoming)
         else:
-            merged = dict(entry.get("cookies") or {})
+            merged = _clean_cookies(entry.get("cookies"))
             merged.update(incoming)
         _cf_store[host] = {
             "cookies": merged,
@@ -1000,9 +1022,17 @@ def browser_cookies_for(host, cookie_header):
 
 
 def build_cookie_header(host, incoming_cookie):
-    """CF ストア + ブラウザ由来のクッキーを 1 本のヘッダにまとめる。"""
+    """CF ストア + ブラウザ由来のクッキーを 1 本のヘッダにまとめる。
+
+    main-53: ブラウザ由来分も _clean_cookies を通す。main-52 は
+    CF ストアへの保存・harvest 側だけ掃除していたので、名前空間
+    プレフィックス付きでブラウザのジャーに残った URL 名クッキーが
+    あれば、プレフィックスを剥がした元の不正な名前のまま上流へ
+    送られてしまう経路が残っていた。
+    """
     merged = dict(cf_cookies_for(host) or {})
     merged.update(browser_cookies_for(host, incoming_cookie))
+    merged = _clean_cookies(merged)
     if not merged:
         return ""
     return "; ".join(f"{k}={v}" for k, v in merged.items() if v != "")
@@ -1061,6 +1091,10 @@ def response_set_cookie_headers(resp):
         if not name or name in seen:
             continue
         seen.add(name)
+        if not _COOKIE_NAME_OK.match(str(name)):
+            # main-53: URL 名など不正な名前のクッキーはブラウザの
+            # ジャーへ植えない (植わると次回以降そのまま送り返される)。
+            continue
         value = getattr(c, "value", "") or ""
         expires = getattr(c, "expires", None)
         max_age = None
@@ -1173,6 +1207,7 @@ _PROTECT_JS = r"""
     var _POPUP_BLOCK_VOID = !!__CFG.popupBlockVoid;
     var _POPUP_BLOCK_EXTERNAL = !!__CFG.popupBlockExternal;
     var _POPUP_ALLOW = __CFG.popupAllow || [];
+    var _UNI_DIRECT = !!__CFG.uniDirect;
     var _HEARTBEAT_MS = 3000;
     var _PROXY_ORIGIN = '';
     try { _PROXY_ORIGIN = location.origin; } catch(e) {}
@@ -1321,9 +1356,13 @@ _PROTECT_JS = r"""
     }
     function _pgSameSite(host) {
         if (!host || !_pgBaseHost) return false;
-        return host === _pgBaseHost ||
+        if (host === _pgBaseHost ||
             host.slice(-(_pgBaseHost.length + 1)) === '.' + _pgBaseHost ||
-            _pgBaseHost.slice(-(host.length + 1)) === '.' + host;
+            _pgBaseHost.slice(-(host.length + 1)) === '.' + host) return true;
+        // ミラー族: 数字だけが違うホスト (61 -> 63 等) は同一サイト扱い
+        var sk = function(h) { return h.replace(/[0-9]/g, ''); };
+        var a = sk(host), b = sk(_pgBaseHost);
+        return !!a && a === b && /[a-z]/.test(a) && a.indexOf('.') !== -1;
     }
     // 押した要素が宣言していた遷移先か。解決済みホスト一覧での完全一致を
     // 本命とし、従来の部分一致は scheme の無い素のホスト表記への保険として
@@ -1422,6 +1461,10 @@ _PROTECT_JS = r"""
             } catch(e) {}
             _pgIntent = {
                 t: Date.now(),
+                x: (ev && typeof ev.clientX === 'number') ? ev.clientX : null,
+                y: (ev && typeof ev.clientY === 'number') ? ev.clientY : null,
+                el: el || null,
+                anchor: a || null,
                 url: url,
                 host: url ? _pgResolve(url).hostname.toLowerCase() : null,
                 decl: decl.toLowerCase().slice(0, 2000),
@@ -1566,6 +1609,195 @@ _PROTECT_JS = r"""
         _trace('popup-guard:' + _POPUP_GUARD, kind + ' ' + String(rawUrl).slice(0, 160));
         _pgSend(kind, rawUrl, _pgIntentInfo());
     }
+    function _pgB64Url(text) {
+        try {
+            return btoa(unescape(encodeURIComponent(text)))
+                .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        } catch(e) { return ''; }
+    }
+    var _PG_DETAIL_RE = /\/(?:voddetail\/\d+|vod\/detail\/id\/\d+)/i;
+    function _pgDirectUrl(innerUrl) {
+        // 詳細ページ行きを、詳細を飛ばして再生へ直行する経路へ替える
+        if (!_UNI_DIRECT || !innerUrl) return '';
+        try {
+            var u = _pgResolve(innerUrl);
+            if (!u || !_PG_DETAIL_RE.test(u.pathname || '')) return '';
+            var enc = _pgB64Url(u.href);
+            return enc ? '/__relay/u_direct?u=' + encodeURIComponent(enc) : '';
+        } catch(e) { return ''; }
+    }
+    // ---- 外部遷移ブロック後の「正しい遷移先」への寄せ ----
+    // 広告アンカー自体がカードを覆っている / カードの行き先が外部に
+    // 差し替わっている場合、止めるだけでは動画に辿り着けない。
+    // 同じカード内の本物リンク (voddetail / vodplay / vod/play) が
+    // あればそこへ、無ければカードのタイトルから詳細を解決する
+    // /__relay/find へ寄せる。特定できないときは何もしない
+    // (元のページに留まる / サーバ側ブロック画面)。
+    var _PG_VOD_LINK_RE = /\/(?:voddetail\/\d+|vodplay\/\d+-\d+-\d+|vod\/play\/id\/\d+|vod\/detail\/id\/\d+)/i;
+    function _pgCardLabel(root) {
+        try {
+            var img = root.querySelector ? root.querySelector('img') : null;
+            var label = '';
+            if (img) {
+                label = (img.getAttribute('alt') || img.getAttribute('title') ||
+                         img.getAttribute('data-alt') || img.getAttribute('data-title') || '').trim();
+            }
+            if (!label && root.getAttribute) {
+                label = (root.getAttribute('title') || root.getAttribute('data-title') || '').trim();
+            }
+            if (!label && root.querySelector) {
+                var h = root.querySelector('h1, h2, h3, h4, .title, [class*="title"], [class*="name"]');
+                if (h) label = (h.textContent || '').trim();
+            }
+            if (!label && img && root.textContent &&
+                root.querySelectorAll && root.querySelectorAll('img').length === 1) {
+                // サムネ付きカードの本文先頭行をタイトル候補にする
+                var lines = String(root.textContent).split(/\n+/);
+                for (var li = 0; li < lines.length; li++) {
+                    var line = lines[li].replace(/\s+/g, ' ').trim();
+                    if (line.length >= 4 && line.length <= 100 &&
+                        !/^(再生|詳細|広告|pr|hd|更新|\d+)$/i.test(line)) {
+                        label = line;
+                        break;
+                    }
+                }
+            }
+            label = label.replace(/\s+/g, ' ').trim();
+            if (label.length < 4 || label.length > 100) return '';
+            if (/^(広告|pr|banner|click|ad)$/i.test(label)) return '';
+            // セクション見出し (例: 视频一区更多) を作品タイトルと誤認しない
+            if (label.length <= 12 &&
+                /(更多|视频|推荐|热门|最新|分类|专区|一区|二区|三区|四区|五区|首页|登录|注册|搜索|排行榜|专题|更新)/.test(label)) {
+                return '';
+            }
+            return label;
+        } catch(e) { return ''; }
+    }
+    function _pgMaccmsLike(container) {
+        try {
+            var bp = '';
+            try { bp = new URL(_BASE).pathname || ''; } catch(e) {}
+            if (/\/(?:vod|voddetail|vodplay|chu)(?:\/|$)/i.test(bp)) return true;
+            if (bp.indexOf('index.php') !== -1) return true;
+            if (container && container.className &&
+                String(container.className).indexOf('item-box') !== -1) return true;
+            return !!document.querySelector(
+                'a[href*="voddetail"], a[href*="vodplay"], a[href*="vod%2Fplay"]');
+        } catch(e) { return false; }
+    }
+    function _pgRecoverTarget(starts, blockedA) {
+        try {
+            // 本物の実リンクを押していたなら、それが正しい遷移先
+            if (_pgIntent && _pgIntent.url) {
+                var iu = _pgResolve(_pgIntent.url);
+                if (iu && _pgSameSite(iu.hostname.toLowerCase())) {
+                    return _pgDirectUrl(_pgIntent.url) || _pgIntent.url;
+                }
+            }
+            var onDetail = /\/voddetail\//i.test(_BASE || '');
+            var label = '';
+            var labelRoot = null;
+            for (var si = 0; si < starts.length; si++) {
+                var cur = starts[si];
+                for (var depth = 0; cur && depth < 7; depth++) {
+                    var tag = String(cur.tagName || '').toLowerCase();
+                    if (tag === 'body' || tag === 'html') break;
+                    if (cur.querySelectorAll) {
+                        var anchors = cur.querySelectorAll('a[href]');
+                        if (!label && anchors.length <= 12) {
+                            var lb0 = _pgCardLabel(cur);
+                            if (lb0 && cur.querySelector && cur.querySelector('img')) {
+                                label = lb0; labelRoot = cur;
+                            }
+                        }
+                        if (anchors.length > 12) {
+                            // 広すぎる容器では、タイトルが一致する詳細リンクだけ拾う
+                            if (label) {
+                                for (var bi = 0; bi < anchors.length; bi++) {
+                                    var bc = anchors[bi];
+                                    if (blockedA && bc === blockedA) continue;
+                                    var bu = _pgResolve(bc.href);
+                                    if (!bu || !_pgSameSite(bu.hostname.toLowerCase())) continue;
+                                    if (!_PG_VOD_LINK_RE.test(bu.pathname || '')) continue;
+                                    var bimg = bc.querySelector ? bc.querySelector('img') : null;
+                                    var btext = ((bc.textContent || '') + ' ' +
+                                        (bimg ? (bimg.getAttribute('alt') || '') : '')).trim();
+                                    if (btext && (btext.indexOf(label) !== -1 ||
+                                                  label.indexOf(btext) !== -1)) {
+                                        return _pgDirectUrl(bc.href) || bc.href;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        var detail = '', play = '', find = '';
+                        for (var ai = 0; ai < anchors.length; ai++) {
+                            var cand = anchors[ai];
+                            if (blockedA && cand === blockedA) continue;
+                            var raw = cand.getAttribute('href') || '';
+                            if (raw.indexOf('/__relay/find') === 0) { find = raw; continue; }
+                            var cu = _pgResolve(cand.href);
+                            if (!cu || !_pgSameSite(cu.hostname.toLowerCase())) continue;
+                            if (!_PG_VOD_LINK_RE.test(cu.pathname || '')) continue;
+                            if (/\/(?:vodplay|vod\/play)\//i.test(cu.pathname)) play = play || cand.href;
+                            else detail = detail || cand.href;
+                        }
+                        var hit = onDetail ? (play || detail) : (detail || play);
+                        if (hit) return _pgDirectUrl(hit) || hit;
+                        if (find) return find;
+                        if (!label) {
+                            var lb = _pgCardLabel(cur);
+                            if (lb && cur.querySelector && cur.querySelector('img')) {
+                                label = lb; labelRoot = cur;
+                            }
+                        }
+                    }
+                    cur = cur.parentElement;
+                }
+            }
+            if (label && _pgMaccmsLike(labelRoot)) {
+                var origin = '';
+                try { origin = new URL(_BASE).origin; } catch(e) {}
+                if (origin) {
+                    return '/__relay/find?wd=' + encodeURIComponent(label) +
+                        '&o=' + encodeURIComponent(origin);
+                }
+            }
+        } catch(e) {}
+        return '';
+    }
+    function _pgGoRecover(url, kind) {
+        if (!url) return false;
+        if (_pgIntent) {
+            if (_pgIntent.recovered) return false;
+            _pgIntent.recovered = true;
+        }
+        return _pgSameFrameGo(url, kind);
+    }
+    function _pgScheduleRecover(kind) {
+        // window.open / location の便乗を止めた場合、本来のクリックが
+        // そのまま進むことがある。少し待って、まだ同じ文書にいる
+        // ときだけ正しい遷移先へ寄せる (二重遷移を避ける)。
+        try {
+            if (!_pgIntent || _pgIntent.recovered) return;
+            if (Date.now() - _pgIntent.t > 15000) return;
+            var starts = [_pgIntent.el, _pgIntent.anchor];
+            try {
+                if (document.elementsFromPoint && _pgIntent.x !== null) {
+                    var stack = document.elementsFromPoint(_pgIntent.x, _pgIntent.y) || [];
+                    for (var ei = 0; ei < stack.length && ei < 6; ei++) {
+                        starts.push(stack[ei]);
+                    }
+                }
+            } catch(e) {}
+            setTimeout(function() {
+                try {
+                    var url = _pgRecoverTarget(starts, null);
+                    if (url) _pgGoRecover(url, kind);
+                } catch(e) {}
+            }, 30);
+        } catch(e) {}
+    }
     // about:blank を開いてから中身の window の location を差し替える
     // 手口への対策。blank の時点では行き先が分からないので、実windowは
     // 返さず「遅延window」を返し、最初の実URLへの遷移で改めて照合する。
@@ -1639,6 +1871,7 @@ _PROTECT_JS = r"""
                 if (_POPUP_GUARD === 'observe') {
                     return _realOpen.apply(window, arguments);
                 }
+                _pgScheduleRecover('open-recover');
                 return _pgDummy(name);
             };
             try { window.__relayPopupGuard = _POPUP_GUARD; } catch(e) {}
@@ -1664,6 +1897,20 @@ _PROTECT_JS = r"""
                     u.pathname.indexOf('/__relay/') === 0) return;
             } catch(e) {}
             if (_POPUP_ALLOW.indexOf(host) !== -1 || _pgSameSite(host)) {
+                // 詳細ページ行きの実クリックは、詳細を飛ばして再生へ直行
+                // (サーバ側で詳細を先読みして最初の再生リンクを取る)。
+                // 修飾キー付きクリックは詳細を開く逃げ道として素通し。
+                if (_UNI_DIRECT && ev.isTrusted && !ev.ctrlKey && !ev.metaKey &&
+                    !ev.shiftKey && !ev.altKey) {
+                    var direct = _pgDirectUrl(u.href);
+                    if (direct) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        ev.stopImmediatePropagation();
+                        _pgSameFrameGo(direct, 'detail-direct');
+                        return;
+                    }
+                }
                 // 許可ホスト/同一サイトでも _blank のままだと実タブが開く
                 // ので、同一フレーム変換が有効ならそちらへ寄せる
                 if (tgt === '_blank' && _POPUP_SAME_FRAME && _POPUP_GUARD === 'block') {
@@ -1684,6 +1931,25 @@ _PROTECT_JS = r"""
                     ev.preventDefault();
                     ev.stopPropagation();
                     ev.stopImmediatePropagation();
+                    // カードを覆う広告なら、下にある本物カードも探す
+                    var starts = [];
+                    if (!ev.isTrusted && _pgIntent && _pgIntent.el) {
+                        starts.push(_pgIntent.el);
+                    }
+                    starts.push(el, a);
+                    try {
+                        if (document.elementsFromPoint &&
+                            typeof ev.clientX === 'number') {
+                            var stack = document.elementsFromPoint(ev.clientX, ev.clientY) || [];
+                            for (var ei = 0; ei < stack.length && ei < 6; ei++) {
+                                if (stack[ei] !== el && stack[ei] !== a) {
+                                    starts.push(stack[ei]);
+                                }
+                            }
+                        }
+                    } catch(e) {}
+                    var rec = _pgRecoverTarget(starts, a);
+                    if (rec) _pgGoRecover(rec, 'anchor-recover');
                 }
                 return;
             }
@@ -1726,6 +1992,48 @@ _PROTECT_JS = r"""
         } catch(e) {}
     }
     try { window.addEventListener('click', _pgAnchorGuard, true); } catch(e) {}
+    // リンクでないカード (div) のクリックに広告遷移だけが仕込まれて
+    // いると、ブロック後に何も起きず「押しても動かない」になる。
+    // 実クリック後しばらく遷移が起きなければ、押したカードから
+    // 正しい遷移先を特定して直接動画へ寄せる。
+    var _pgClickFallbackTimer = null;
+    try {
+        window.addEventListener('click', function(ev) {
+            try {
+                if (_POPUP_GUARD !== 'block' || !ev.isTrusted) return;
+                if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+                var el = ev.target;
+                if (!el || !el.closest) return;
+                if (el.closest('a[href], button, input, select, textarea, label, form, header, nav, footer')) return;
+                var starts = [el];
+                try {
+                    if (document.elementsFromPoint &&
+                        typeof ev.clientX === 'number') {
+                        var stack = document.elementsFromPoint(ev.clientX, ev.clientY) || [];
+                        for (var ei = 0; ei < stack.length && ei < 6; ei++) {
+                            starts.push(stack[ei]);
+                        }
+                    }
+                } catch(e) {}
+                var target = _pgRecoverTarget(starts, null);
+                if (!target) {
+                    _pgSend('click-recover-none', String(el.tagName || '?').toLowerCase());
+                    return;
+                }
+                var intent = _pgIntent;
+                var hrefAtClick = String(location.href);
+                if (_pgClickFallbackTimer) clearTimeout(_pgClickFallbackTimer);
+                _pgClickFallbackTimer = setTimeout(function() {
+                    try {
+                        if (String(location.href) !== hrefAtClick) return;
+                        if (intent && intent.recovered) return;
+                        if (_pgIntent !== intent) return;
+                        _pgGoRecover(target, 'click-recover');
+                    } catch(e) {}
+                }, 700);
+            } catch(e) {}
+        }, true);
+    } catch(e) {}
     // form の合成 submit（target=_blank）も同じ扱いにする
     try {
         window.addEventListener('submit', function(ev) {
@@ -1746,8 +2054,6 @@ _PROTECT_JS = r"""
     function _pgBlocksNav(rawUrl) {
         if (_POPUP_GUARD === 'off') return false;
         if (_pgSameFrameBypass) { _pgSameFrameBypass = false; return false; }
-        var fresh = _pgIntent && (Date.now() - _pgIntent.t < 1500);
-        if (!fresh) return false;
         var u = _pgResolve(rawUrl);
         if (!u) return false;
         var host = u.hostname.toLowerCase();
@@ -1757,6 +2063,18 @@ _PROTECT_JS = r"""
             if (u.origin === _PROXY_ORIGIN &&
                 u.pathname.indexOf('/__relay/') === 0) return false;
         } catch(e) {}
+        // 外部遮断が有効なら、クリックからの経過時間や意図記録の有無に
+        // 関係なく外部への location 遷移を止める。従来はクリック後
+        // 1.5秒を過ぎた遅延ジャンプや、意図が記録されなかった遷移
+        // (iframe 起点・タイマー等) がすり抜けていた。
+        // アンカー / window.open の外部遮断と方針を揃える。
+        if (_POPUP_BLOCK_EXTERNAL && _POPUP_GUARD === 'block') {
+            _pgNote('nav-external-block', rawUrl);
+            _pgScheduleRecover('nav-recover');
+            return true;
+        }
+        var fresh = _pgIntent && (Date.now() - _pgIntent.t < 1500);
+        if (!fresh) return false;
         // 押 ��た要素自身が宣言していた行き先は遮断対象にしない。
         // ただし void 起点の外部ジャンプは広告遷移として除外する
         // （v8: void+onclick 型は location 経由でも通さない）。
@@ -2555,6 +2873,7 @@ def build_protect_script(base_url, is_challenge=False, is_top_doc=False, doc_bas
         "popupBlockVoid": POPUP_GUARD_BLOCK_VOID,
         "popupBlockExternal": POPUP_GUARD_BLOCK_EXTERNAL,
         "popupAllow": sorted(POPUP_GUARD_ALLOW_HOSTS),
+        "uniDirect": bool(globals().get("UNI_DIRECT_DETAIL", True)),
     }
     return (
         "window.__RELAY_CFG = "
@@ -2569,7 +2888,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=44"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=54"{attrs}></script>'
     )
 
 
@@ -2603,7 +2922,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=44"
+    ext["src"] = "/__relay/protect.js?v=54"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -2854,6 +3173,34 @@ def _img_placeholder_resp():
     return r
 
 
+def _perform_fresh(method, url, headers, timeout, stream, impersonate, direct):
+    """セッション/クッキー無しの素の取得 (520対策の最終段)。
+
+    Cookie・sec-ch-ua系を落とし、UAを impersonate と揃え、
+    Accept-Encoding も gzip/deflate だけにして、ヘッダ不整合の
+    要因をまとめて外す。
+    """
+    h = {
+        k: v
+        for k, v in (headers or {}).items()
+        if k.lower() not in ("cookie", "sec-ch-ua", "sec-ch-ua-mobile",
+                             "sec-ch-ua-platform", "accept-encoding")
+    }
+    h["User-Agent"] = REAL_CHROME_UA
+    return crequests.request(
+        method,
+        url,
+        headers=finalize_headers(h),
+        stream=stream,
+        timeout=timeout,
+        verify=UPSTREAM_VERIFY,
+        allow_redirects=True,
+        impersonate=impersonate or CF_IMPERSONATE,
+        accept_encoding="gzip, deflate",
+        proxies={} if direct else upstream_proxy_map(),
+    )
+
+
 def do_request(us, method, url, headers, data, timeout, stream, impersonate):
     image = _is_image_target(url, headers)
     host = _host_key(url)
@@ -2867,24 +3214,76 @@ def do_request(us, method, url, headers, data, timeout, stream, impersonate):
         budget = 2 if image else 1
     else:
         budget = 1 + (RETRY_ATTEMPTS_IMAGE if image else RETRY_ATTEMPTS)
+    if not image and method in ("GET", "HEAD"):
+        budget = max(budget, 4)  # 520対策ラダー (main-54)
     attempt = 0
     used_fallback = False
     used_direct = False
+    fresh_stage = 0
 
     while True:
         attempt += 1
         try:
-            resp = _perform(
-                us,
-                method,
-                url,
-                headers,
-                data,
-                _timeout_for(host, timeout, image),
-                stream,
-                impersonate,
-                direct=used_direct,
-            )
+            if fresh_stage:
+                resp = _perform_fresh(
+                    method,
+                    url,
+                    headers,
+                    _timeout_for(host, timeout, image),
+                    stream,
+                    impersonate,
+                    direct=used_direct,
+                )
+            else:
+                resp = _perform(
+                    us,
+                    method,
+                    url,
+                    headers,
+                    data,
+                    _timeout_for(host, timeout, image),
+                    stream,
+                    impersonate,
+                    direct=used_direct,
+                )
+            if (
+                not image
+                and method in ("GET", "HEAD")
+                and resp.status_code in (502, 503, 504, 520, 521, 522, 523, 524)
+                and attempt < budget
+            ):
+                # 上流CFの520等への対策ラダー (main-54):
+                #  1回目: プロキシ⇔直接を切替
+                #  2回目: クッキー/ヘッダ不整合を外した素の取得
+                #  3回目: 素の取得 + 経路切替 + 別impersonate
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                _host_fail(host)
+                if attempt == 1:
+                    if upstream_proxy_map():
+                        used_direct = not used_direct
+                elif attempt == 2:
+                    fresh_stage = 1
+                    invalidate_cf(host)
+                else:
+                    fresh_stage = 2
+                    if upstream_proxy_map():
+                        used_direct = not used_direct
+                    impersonate = pick_impersonate(None)
+                delay = RETRY_BACKOFF * attempt + random.uniform(0, 0.3)
+                log.info(
+                    "upstream %d retry %d/%d %s direct=%s in %.1fs",
+                    resp.status_code,
+                    attempt,
+                    budget - 1,
+                    host,
+                    used_direct,
+                    delay,
+                )
+                time.sleep(delay)
+                continue
             if image and resp.status_code in IMAGE_RETRY_STATUS and attempt < budget:
                 try:
                     resp.close()
@@ -4159,7 +4558,7 @@ def relay_find():
     def _fetch(label, use_requests=False, proxies="default"):
         kwargs = dict(
             impersonate=CF_IMPERSONATE,
-            timeout=(CONNECT_TIMEOUT, 20),
+            timeout=(4, 10),
             verify=UPSTREAM_VERIFY,
             accept_encoding=ACCEPT_ENCODING,
         )
@@ -4171,7 +4570,7 @@ def relay_find():
             if use_requests:
                 r = requests.get(
                     search_url,
-                    timeout=20,
+                    timeout=(4, 10),
                     verify=UPSTREAM_VERIFY,
                     proxies={"http": None, "https": None},
                 )
@@ -4186,17 +4585,38 @@ def relay_find():
             return ""
         return _find_detail_id(body.decode("utf-8", errors="replace"), wd)
 
-    detail_id = _fetch("warp")
-    if not detail_id:
-        detail_id = _fetch("direct", proxies="none")
-    if not detail_id:
-        detail_id = _fetch("requests", use_requests=True)
+    # 3経路を並列に投げ、最初に当たったものを採用する。
+    # 直列だと1経路20秒×3で読み込みが止まって見えるため (main-50)。
+    detail_id = ""
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        futs = [
+            pool.submit(_fetch, "warp"),
+            pool.submit(_fetch, "direct", proxies="none"),
+            pool.submit(_fetch, "requests", use_requests=True),
+        ]
+        try:
+            for fut in as_completed(futs, timeout=15):
+                try:
+                    got = fut.result()
+                except Exception:
+                    got = ""
+                if got:
+                    detail_id = got
+                    break
+        except FuturesTimeout:
+            pass
+    finally:
+        # 遅い経路の完了を待たずに返す (待つと並列化の意味が無い)
+        pool.shutdown(wait=False)
     log.info("find: wd=%s -> id=%s tries=%s", wd[:40], detail_id or "-", tries)
     if detail_id:
         detail_url = f"{origin}/voddetail/{detail_id}/"
 
     if detail_url:
-        go = "/go?url=" + quote(detail_url, safe="")
+        go = ("/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
+              if globals().get("UNI_DIRECT_DETAIL")
+              else "/go?url=" + quote(detail_url, safe=""))
         with _find_cache_lock:
             _find_cache[cache_key] = go
         return redirect(go, code=302)
@@ -4260,6 +4680,7 @@ def relay_status():
         }
     return jsonify(
         {
+            "build": "main-54",
             "cf_impersonate": CF_IMPERSONATE,
             "accept_encoding": ACCEPT_ENCODING,
             "disable_sw": DISABLE_SW,
@@ -4270,6 +4691,7 @@ def relay_status():
             "popup_guard_block_external": POPUP_GUARD_BLOCK_EXTERNAL,
             "promo_card_rescue": PROMO_CARD_RESCUE,
             "uni_player": UNI_PLAYER,
+            "uni_direct_detail": globals().get("UNI_DIRECT_DETAIL", True),
             "eng_base": ENG_BASE,
             "popup_guard_allow_hosts": sorted(POPUP_GUARD_ALLOW_HOSTS),
             "connect_timeout": CONNECT_TIMEOUT,
@@ -4325,7 +4747,7 @@ def relay_harvest():
 
     clean = {
         str(k): str(v)
-        for k, v in merged.items()
+        for k, v in _clean_cookies(merged).items()
         if k
         and str(v) != ""
         and not str(k).startswith("relay_")
@@ -4476,6 +4898,180 @@ HOME_HTML = """
 </body>
 </html>
 """
+
+
+# ============================================================================
+# 外部サイトへのトップ遷移ブロック（サーバ側の受け皿）
+# ============================================================================
+# 保護スクリプト（popup-guard）はアンカー / window.open / location 遷移を
+# ブラウザ側で止めるが、次の経路は JS では止められない:
+#   * 同一サイトのリンク先がサーバ側で 302 して外部ランディングへ飛ぶ
+#     （取得側がリダイレクトを追うため、画面だけ変なサイトになる）
+#   * meta refresh / 保護スクリプトが効かない文書からの遷移
+# そこで、ページ内から始まったトップレベル GET 遷移に限って、
+# 「遷移先（またはリダイレクト到達先）ホストが、元のページとも
+# リンク先とも無関係な外部ホスト」なら配信せずに止める。
+# ホームの入力フォームから直接開いた場合は対象外（本人の明示入力）。
+# ミラー族（数字だけ違うホスト）・サブドメイン・許可ホスト・
+# ENG_BASE・ホスト退避先は同一サイト扱いで通す。
+
+
+def _nav_host_skeleton(host):
+    return re.sub(r"\d+", "", (host or "").lower())
+
+
+def _nav_host_related(host, other):
+    host = (host or "").lower()
+    other = (other or "").lower()
+    if not host or not other:
+        return False
+    if host == other:
+        return True
+    if host.endswith("." + other) or other.endswith("." + host):
+        return True
+    sk_h, sk_o = _nav_host_skeleton(host), _nav_host_skeleton(other)
+    if sk_h and sk_h == sk_o and "." in sk_h and re.search(r"[a-z]", sk_h):
+        return True
+    if HOST_FALLBACKS.get(host) == other or HOST_FALLBACKS.get(other) == host:
+        return True
+    return False
+
+
+def _nav_host_allowed(host, ref_host, target_host):
+    host = (host or "").lower()
+    if not host:
+        return True
+    if host in POPUP_GUARD_ALLOW_HOSTS:
+        return True
+    if host == "challenges.cloudflare.com":
+        return True
+    eng_host = (globals().get("_ENG_HOST") or "").lower()
+    if eng_host and _nav_host_related(host, eng_host):
+        return True
+    return _nav_host_related(host, ref_host) or _nav_host_related(
+        host, target_host
+    )
+
+
+def _actual_page_referer(incoming_referer, referer_page_url):
+    """ページ内遷移の元ページURL。ホーム入力など明示入力では空を返す。
+
+    Referer が /go?url=<元ページ> 形式、またはパス形式のページURLの
+    ときだけ「ページ内から始まった遷移」とみなす。リレーのホーム
+    （/）からの入力は、セッションに前のサイトが残っていても対象外。
+    """
+    try:
+        parsed = urlparse(incoming_referer or "")
+    except Exception:
+        return ""
+    if not parsed.netloc:
+        return ""
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    candidate = params.get("url", "")
+    if candidate:
+        cp = urlparse(candidate)
+        if cp.scheme in ("http", "https") and cp.netloc:
+            return candidate
+    if parsed.path.startswith("/__relay/"):
+        return ""
+    if parsed.path not in ("", "/", "/go"):
+        return referer_page_url or ""
+    return ""
+
+
+def _external_nav_blocked(dest_header, method, host, ref_host, target_host):
+    """トップレベル GET 遷移が無関係な外部ホスト行きなら True。"""
+    if not (POPUP_GUARD == "block" and POPUP_GUARD_BLOCK_EXTERNAL):
+        return False
+    if dest_header != "document" or method != "GET":
+        return False
+    if not ref_host:
+        return False
+    return not _nav_host_allowed(host, ref_host, target_host)
+
+
+def _nav_recovery_url(ref_url, *candidate_urls):
+    """ブロックした遷移から正しい遷移先を復元できる場合、そのURL。
+
+    遷移先URL（またはリダイレクト到達先）のクエリに作品IDや
+    タイトルが含まれていれば、元サイトの詳細ページ / タイトル解決
+    (/__relay/find) へ寄せる。特定できなければ空（ブロック画面）。
+    """
+    try:
+        ref = urlparse(ref_url or "")
+        if ref.scheme not in ("http", "https") or not ref.netloc:
+            return ""
+        origin = f"{ref.scheme}://{ref.netloc}"
+        seen = []
+
+        def collect(url, depth=0):
+            if not url or depth > 2 or url in seen:
+                return {}
+            seen.append(url)
+            try:
+                q = dict(parse_qsl(urlparse(url).query, keep_blank_values=True))
+            except Exception:
+                return {}
+            out = dict(q)
+            for key in ("url", "u", "target", "redirect", "next"):
+                inner = q.get(key) or ""
+                if inner.startswith(("http://", "https://")):
+                    for k, v in collect(inner, depth + 1).items():
+                        out.setdefault(k, v)
+            return out
+
+        params = {}
+        for cand in candidate_urls:
+            for k, v in collect(cand).items():
+                params.setdefault(k.lower(), v)
+        for key in ("vod_id", "vodid", "id", "vid"):
+            val = str(params.get(key) or "").strip()
+            if re.fullmatch(r"\d{1,12}", val):
+                detail = f"{origin}/voddetail/{val}/"
+                if detail not in candidate_urls:
+                    return "/go?url=" + urllib.parse.quote(detail, safe="")
+        for key in ("wd", "title", "name", "keyword", "q"):
+            val = str(params.get(key) or "").strip()
+            if 4 <= len(val) <= 100 and not val.startswith(("http://", "https://")):
+                return (
+                    "/__relay/find?wd="
+                    + urllib.parse.quote(val, safe="")
+                    + "&o="
+                    + urllib.parse.quote(origin, safe="")
+                )
+    except Exception:
+        pass
+    return ""
+
+
+def _external_nav_block_response(host):
+    import html as _html
+
+    safe_host = _html.escape(host or "")
+    body = (
+        "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>外部サイトへの遷移をブロックしました</title>"
+        "<body style=\"font-family:system-ui,sans-serif;background:#0b0f17;"
+        "color:#dde3ee;display:flex;align-items:center;justify-content:center;"
+        "min-height:100vh;margin:0;padding:16px\">"
+        "<div style=\"max-width:480px;text-align:center\">"
+        "<p style=\"font-size:17px;font-weight:700\">"
+        "外部サイトへの遷移をブロックしました</p>"
+        f"<p style=\"color:#9fb0c7;font-size:13px;word-break:break-all\">{safe_host}</p>"
+        "<p style=\"color:#9fb0c7;font-size:13px\">"
+        "開きたいサイトは、リレーのホームからURLを直接入力してください。</p>"
+        "<button onclick=\"history.back()\" style=\"padding:10px 18px;"
+        "border:1px solid #2a3446;border-radius:9px;background:#131b2a;"
+        "color:#dde3ee;font:inherit;cursor:pointer\">← 戻る</button>"
+        "</div></body></html>"
+    )
+    return Response(
+        body,
+        status=200,
+        content_type="text/html; charset=utf-8",
+        headers=[("Cache-Control", "no-store")],
+    )
 
 
 def append_query_params(url, params):
@@ -4688,6 +5284,39 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         return redirect(
             "/__relay/u_watch?u=" + urllib.parse.quote(eng_b64e(target_url), safe="")
         )
+
+    # 詳細ページ行きのページ内遷移は、詳細を飛ばして再生へ直行する
+    # (クライアント側で拾えなかった location 遷移・合成クリック用)。
+    # ホームからの直接入力と u_direct からのフォールバックは素通し。
+    if (
+        UNI_PLAYER
+        and UNI_DIRECT_DETAIL
+        and request.method == "GET"
+        and not wants_range
+        and _uni_detail_id(target_url)
+        and _actual_page_referer(incoming_referer, referer_page_url)
+    ):
+        log.info("uni: detail-direct switch: %s", safe_target_url)
+        return redirect(
+            "/__relay/u_direct?u="
+            + urllib.parse.quote(eng_b64e(target_url), safe="")
+        )
+
+    # ページ内から始まった外部ホストへのトップ遷移は取得前に止める
+    # （meta refresh や保護スクリプト回避の受け皿。直接入力は対象外）
+    _nav_ref_url = _actual_page_referer(incoming_referer, referer_page_url)
+    _nav_ref_host = (urlparse(_nav_ref_url).hostname or "").lower() if _nav_ref_url else ""
+    if _external_nav_blocked(
+        dest_header, request.method, target_host, _nav_ref_host, ""
+    ):
+        log.info(
+            "external-nav-block (pre): %s -> %s", _nav_ref_host, target_host
+        )
+        _rec = _nav_recovery_url(_nav_ref_url, target_url)
+        if _rec:
+            log.info("external-nav-recover (pre): -> %s", _rec[:120])
+            return redirect(_rec)
+        return _external_nav_block_response(target_host)
 
     user_sessions = get_user_sessions()
     _gc_sessions()
@@ -4924,6 +5553,28 @@ def proxy(path, upstream_data=None, upstream_content_type=None):
         content_type = r.headers.get("Content-Type", "") or ""
         mime_hint = mimetypes.guess_type(clean_url_for_mime(target_url))[0]
         effective_url = str(r.url or target_url)
+
+        # 同一サイトのリンク先がサーバ側リダイレクトで外部へ飛んだ場合も
+        # 配信しない（JS の popup-guard では止められない経路）
+        _eff_host = (urlparse(effective_url).hostname or "").lower()
+        if _eff_host and _external_nav_blocked(
+            dest_header, request.method, _eff_host, _nav_ref_host, target_host
+        ):
+            log.info(
+                "external-nav-block (redirect): %s -> %s -> %s",
+                _nav_ref_host,
+                target_host,
+                _eff_host,
+            )
+            try:
+                r.close()
+            except Exception:
+                pass
+            _rec = _nav_recovery_url(_nav_ref_url, target_url, effective_url)
+            if _rec:
+                log.info("external-nav-recover (redirect): -> %s", _rec[:120])
+                return redirect(_rec)
+            return _external_nav_block_response(_eff_host)
 
         is_html_response = "html" in content_type.lower() or mime_hint in (
             "text/html",
@@ -6135,6 +6786,8 @@ def _eng_key_url(ent):
 UNI_PLAYER = os.environ.get("UNI_PLAYER", "1").strip() != "0"
 UNI_BUTTON = os.environ.get("UNI_BUTTON", "1").strip() != "0"
 UNI_PATTERN = os.environ.get("UNI_PATTERN", "1").strip() != "0"
+# 詳細リンクのクリックで詳細ページを飛ばし、最初の再生へ直行する
+UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "0").strip() == "1"
 UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
 UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
 
@@ -6887,6 +7540,87 @@ def uni_watch():
         ent = {"title": None}
     return Response(
         _uni_player_html(play_url, ent), content_type="text/html; charset=utf-8"
+    )
+
+
+_UNI_DETAIL_RE = re.compile(r"/(?:voddetail/(\d+)|vod/detail/id/(\d+))", re.I)
+_uni_direct_cache = {}
+
+
+def _uni_detail_id(url):
+    try:
+        p = urllib.parse.urlsplit(url or "")
+    except Exception:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    m = _UNI_DETAIL_RE.search(p.path or "")
+    return (m.group(1) or m.group(2)) if m else ""
+
+
+def _uni_first_play_url(html_text, detail_url):
+    """詳細ページHTMLから、同じ作品IDの最初の再生リンクを取る。
+
+    話数1・src最小を優先し、無ければ出現順の先頭。関連作品の
+    再生リンク (別ID) は拾わない。
+    """
+    detail_id = _uni_detail_id(detail_url)
+    if not detail_id:
+        return ""
+    cands = []
+    for raw in re.findall(r"""href\s*=\s*["']([^"']+)["']""", html_text or "", re.I):
+        href = raw.replace("&amp;", "&").strip()
+        if not href or href.startswith(("javascript:", "#")):
+            continue
+        absu = urllib.parse.urljoin(detail_url, href)
+        hit = _uni_pattern_match(_uni_normalize_play_url(absu))
+        if hit and str(hit[0]) == detail_id:
+            cands.append((hit[2], hit[1], len(cands), _uni_normalize_play_url(absu)))
+    if not cands:
+        return ""
+    cands.sort()
+    return cands[0][3]
+
+
+@app.route("/__relay/u_direct")
+def uni_direct():
+    """詳細ページを先読みして最初の再生リンクを取り、再生へ直行する。
+
+    詳細ページ自体は表示しない。再生リンクが取れなければ詳細ページへ
+    フォールバックする (u_direct 経由の Referer は素通しなので
+    ループしない)。
+    """
+    detail_url = eng_arg("u")
+    if not detail_url or not _uni_detail_id(detail_url):
+        return Response("bad args", status=400)
+    play_url = ""
+    with _uni_lock:
+        hit = _uni_direct_cache.get(detail_url)
+        if hit and time.time() < hit[1]:
+            play_url = hit[0]
+    if not play_url:
+        try:
+            origin = "{0.scheme}://{0.netloc}/".format(
+                urllib.parse.urlsplit(detail_url)
+            )
+            resp, _gate = eng_fetch(
+                detail_url,
+                origin,
+                request.headers.get("Cookie") or eng_ck(),
+            )
+            if resp.status_code == 200:
+                play_url = _uni_first_play_url(resp.text, detail_url)
+        except Exception as exc:
+            log.info("uni: direct fetch failed: %s", type(exc).__name__)
+    if not play_url:
+        log.info("uni: direct fallback to detail: %s", detail_url)
+        return redirect("/go?url=" + urllib.parse.quote(detail_url, safe=""))
+    with _uni_lock:
+        _uni_direct_cache[detail_url] = (play_url, time.time() + 600)
+    log.info("uni: direct %s -> %s", detail_url, play_url)
+    _uni_resolve_bg(play_url, request.headers.get("Cookie") or "")
+    return redirect(
+        "/__relay/u_watch?u=" + urllib.parse.quote(eng_b64e(play_url), safe="")
     )
 
 
