@@ -2888,7 +2888,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=54"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=55"{attrs}></script>'
     )
 
 
@@ -2922,7 +2922,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=54"
+    ext["src"] = "/__relay/protect.js?v=55"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4680,7 +4680,7 @@ def relay_status():
         }
     return jsonify(
         {
-            "build": "main-54",
+            "build": "main-55",
             "cf_impersonate": CF_IMPERSONATE,
             "accept_encoding": ACCEPT_ENCODING,
             "disable_sw": DISABLE_SW,
@@ -6789,7 +6789,7 @@ UNI_PATTERN = os.environ.get("UNI_PATTERN", "1").strip() != "0"
 # 詳細リンクのクリックで詳細ページを飛ばし、最初の再生へ直行する
 UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "0").strip() == "1"
 UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
-UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
+UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "2") or 2)
 
 _uni_pc, _uni_lock = {}, threading.Lock()
 _uni_last_diag = {}
@@ -7453,15 +7453,21 @@ color:#dde3ee;font:inherit;font-size:12px;cursor:pointer}}
       startFragPrefetch: true,
       maxBufferLength: 60,
       maxMaxBufferLength: 120,
-      maxBufferSize: 60 * 1000 * 1000
+      maxBufferSize: 60 * 1000 * 1000,
+      fragLoadingMaxRetry: 6,
+      fragLoadingRetryDelay: 500,
+      fragLoadingMaxRetryTimeout: 8000,
+      manifestLoadingMaxRetry: 4,
+      levelLoadingMaxRetry: 4
     }});
     hls.loadSource(src);
     hls.attachMedia(v);
     hls.on(Hls.Events.MANIFEST_PARSED, function () {{ started = true; note("統合プレイヤーで再生中"); }});
+    hls.on(Hls.Events.FRAG_LOADED, function () {{ tries = 0; }});
     hls.on(Hls.Events.ERROR, function (ev, d) {{
       if (!d.fatal) return;
       tries++;
-      if (tries <= 3) {{
+      if (tries <= 8) {{
         note("再試行中… " + tries);
         if (d.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
         else if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
@@ -7739,6 +7745,37 @@ def uni_seg():
     if found and found.get("seg_urls") and u in found["seg_urls"]:
         _uni_prefetch(found, found["seg_urls"].index(u) + 1, UNI_PREFETCH_AHEAD)
     cookie = (found or {}).get("ck") or eng_ck()
+    if not rng:
+        # セグメントは丸ごと取得してから返す。ストリーム途中で切れると
+        # 欠けたセグメントがプレイヤーに渡って再生が止まるため、
+        # 取得失敗・短い本文はリトライで吸収する (main-55)。
+        last_status = 502
+        for attempt in range(3):
+            try:
+                r, _ = eng_fetch(u, ref, cookie, media=True)
+            except Exception:
+                last_status = 502
+                continue
+            last_status = r.status_code
+            body = r.content or b""
+            want = r.headers.get("content-length")
+            if r.status_code == 200 and body and (
+                not want or not str(want).isdigit() or len(body) >= int(want)
+            ):
+                h = {
+                    "Content-Type": r.headers.get("content-type", "video/mp2t"),
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "public, max-age=3600",
+                    "content-length": str(len(body)),
+                }
+                _eng_seg_put(ck, list(h.items()), body, 200)
+                return Response(body, 200, h)
+            if r.status_code not in (403, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524):
+                break
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+        log.info("uni: seg failed status=%s %s", last_status, u[:80])
+        return Response("upstream", status=502)
     try:
         r, _ = eng_fetch(u, ref, cookie, media=True, rng=rng, stream=True)
     except Exception:
