@@ -796,28 +796,6 @@ def cf_entry_for(host):
     return None
 
 
-_COOKIE_NAME_OK = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
-
-
-def _clean_cookies(cookies):
-    """URLを名前したクッキー等、不正な名前/値を落とす。
-
-    サイトが再生位置などを URL名クッキーで保存することがあり、
-    それをそのまま Cookie ヘッダで送り返すと上流が 520 を返す
-    ことがある (main-52)。
-    """
-    out = {}
-    for k, v in (cookies or {}).items():
-        k = str(k).strip()
-        v = str(v)
-        if not _COOKIE_NAME_OK.match(k):
-            continue
-        if len(v) > 4096 or any(c in v for c in ";\r\n"):
-            continue
-        out[k] = v
-    return out
-
-
 def cf_cookies_for(host):
     entry = cf_entry_for(host)
     return entry["cookies"] if entry else {}
@@ -853,19 +831,19 @@ def store_clearance(host, cookies, fp, source, ttl, replace=False):
             and time.time() - entry.get("ts", 0) < CF_TTL
             else None
         )
-        incoming = _clean_cookies(cookies)
+        incoming = {str(k): str(v) for k, v in (cookies or {}).items()}
         if replace:
             # ブラウザの document.cookie は「今そこにある全部」なので、
             # 送られてこなかったものは削除されたとみなす。
             # ただし CF 系はレスポンスから拾った直後の可能性があるので残す。
             merged = {
                 k: v
-                for k, v in _clean_cookies(entry.get("cookies")).items()
+                for k, v in (entry.get("cookies") or {}).items()
                 if k.startswith("cf_") or k == "__cf_bm"
             }
             merged.update(incoming)
         else:
-            merged = _clean_cookies(entry.get("cookies"))
+            merged = dict(entry.get("cookies") or {})
             merged.update(incoming)
         _cf_store[host] = {
             "cookies": merged,
@@ -2876,7 +2854,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=52"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=49"{attrs}></script>'
     )
 
 
@@ -2910,7 +2888,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=52"
+    ext["src"] = "/__relay/protect.js?v=49"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -3192,33 +3170,6 @@ def do_request(us, method, url, headers, data, timeout, stream, impersonate):
                 impersonate,
                 direct=used_direct,
             )
-            if (
-                not image
-                and method in ("GET", "HEAD")
-                and resp.status_code in (502, 503, 504, 520, 521, 522, 523, 524)
-                and attempt < budget
-            ):
-                # 上流CFの520等は経路依存のことがある。プロキシ⇔直接を
-                # 切り替えて一度だけやり直す (main-52)。
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-                _host_fail(host)
-                if upstream_proxy_map():
-                    used_direct = not used_direct
-                delay = RETRY_BACKOFF * attempt + random.uniform(0, 0.3)
-                log.info(
-                    "upstream %d retry %d/%d %s direct=%s in %.1fs",
-                    resp.status_code,
-                    attempt,
-                    budget - 1,
-                    host,
-                    used_direct,
-                    delay,
-                )
-                time.sleep(delay)
-                continue
             if image and resp.status_code in IMAGE_RETRY_STATUS and attempt < budget:
                 try:
                     resp.close()
@@ -4493,7 +4444,7 @@ def relay_find():
     def _fetch(label, use_requests=False, proxies="default"):
         kwargs = dict(
             impersonate=CF_IMPERSONATE,
-            timeout=(4, 10),
+            timeout=(CONNECT_TIMEOUT, 20),
             verify=UPSTREAM_VERIFY,
             accept_encoding=ACCEPT_ENCODING,
         )
@@ -4505,7 +4456,7 @@ def relay_find():
             if use_requests:
                 r = requests.get(
                     search_url,
-                    timeout=(4, 10),
+                    timeout=20,
                     verify=UPSTREAM_VERIFY,
                     proxies={"http": None, "https": None},
                 )
@@ -4520,38 +4471,17 @@ def relay_find():
             return ""
         return _find_detail_id(body.decode("utf-8", errors="replace"), wd)
 
-    # 3経路を並列に投げ、最初に当たったものを採用する。
-    # 直列だと1経路20秒×3で読み込みが止まって見えるため (main-50)。
-    detail_id = ""
-    pool = ThreadPoolExecutor(max_workers=3)
-    try:
-        futs = [
-            pool.submit(_fetch, "warp"),
-            pool.submit(_fetch, "direct", proxies="none"),
-            pool.submit(_fetch, "requests", use_requests=True),
-        ]
-        try:
-            for fut in as_completed(futs, timeout=15):
-                try:
-                    got = fut.result()
-                except Exception:
-                    got = ""
-                if got:
-                    detail_id = got
-                    break
-        except FuturesTimeout:
-            pass
-    finally:
-        # 遅い経路の完了を待たずに返す (待つと並列化の意味が無い)
-        pool.shutdown(wait=False)
+    detail_id = _fetch("warp")
+    if not detail_id:
+        detail_id = _fetch("direct", proxies="none")
+    if not detail_id:
+        detail_id = _fetch("requests", use_requests=True)
     log.info("find: wd=%s -> id=%s tries=%s", wd[:40], detail_id or "-", tries)
     if detail_id:
         detail_url = f"{origin}/voddetail/{detail_id}/"
 
     if detail_url:
-        go = ("/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
-              if globals().get("UNI_DIRECT_DETAIL")
-              else "/go?url=" + quote(detail_url, safe=""))
+        go = "/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
         with _find_cache_lock:
             _find_cache[cache_key] = go
         return redirect(go, code=302)
@@ -4681,7 +4611,7 @@ def relay_harvest():
 
     clean = {
         str(k): str(v)
-        for k, v in _clean_cookies(merged).items()
+        for k, v in merged.items()
         if k
         and str(v) != ""
         and not str(k).startswith("relay_")
@@ -4963,7 +4893,7 @@ def _nav_recovery_url(ref_url, *candidate_urls):
             if re.fullmatch(r"\d{1,12}", val):
                 detail = f"{origin}/voddetail/{val}/"
                 if detail not in candidate_urls:
-                    return "/go?url=" + urllib.parse.quote(detail, safe="")
+                    return "/__relay/u_direct?u=" + urllib.parse.quote(eng_b64e(detail), safe="")
         for key in ("wd", "title", "name", "keyword", "q"):
             val = str(params.get(key) or "").strip()
             if 4 <= len(val) <= 100 and not val.startswith(("http://", "https://")):
@@ -6721,7 +6651,7 @@ UNI_PLAYER = os.environ.get("UNI_PLAYER", "1").strip() != "0"
 UNI_BUTTON = os.environ.get("UNI_BUTTON", "1").strip() != "0"
 UNI_PATTERN = os.environ.get("UNI_PATTERN", "1").strip() != "0"
 # 詳細リンクのクリックで詳細ページを飛ばし、最初の再生へ直行する
-UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "0").strip() == "1"
+UNI_DIRECT_DETAIL = os.environ.get("UNI_DIRECT_DETAIL", "1").strip() != "0"
 UNI_PREFETCH_INIT = int(os.environ.get("UNI_PREFETCH_INIT", "0") or 0)
 UNI_PREFETCH_AHEAD = int(os.environ.get("UNI_PREFETCH_AHEAD", "1") or 1)
 
