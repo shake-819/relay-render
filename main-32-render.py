@@ -1730,12 +1730,11 @@ _PROTECT_JS = r"""
                             }
                             break;
                         }
-                        var detail = '', play = '', find = '';
+                        var detail = '', play = '';
                         for (var ai = 0; ai < anchors.length; ai++) {
                             var cand = anchors[ai];
                             if (blockedA && cand === blockedA) continue;
                             var raw = cand.getAttribute('href') || '';
-                            if (raw.indexOf('/__relay/find') === 0) { find = raw; continue; }
                             var cu = _pgResolve(cand.href);
                             if (!cu || !_pgSameSite(cu.hostname.toLowerCase())) continue;
                             if (!_PG_VOD_LINK_RE.test(cu.pathname || '')) continue;
@@ -1744,7 +1743,6 @@ _PROTECT_JS = r"""
                         }
                         var hit = onDetail ? (play || detail) : (detail || play);
                         if (hit) return _pgDirectUrl(hit) || hit;
-                        if (find) return find;
                         if (!label) {
                             var lb = _pgCardLabel(cur);
                             if (lb && cur.querySelector && cur.querySelector('img')) {
@@ -1755,14 +1753,8 @@ _PROTECT_JS = r"""
                     cur = cur.parentElement;
                 }
             }
-            if (label && _pgMaccmsLike(labelRoot)) {
-                var origin = '';
-                try { origin = new URL(_BASE).origin; } catch(e) {}
-                if (origin) {
-                    return '/__relay/find?wd=' + encodeURIComponent(label) +
-                        '&o=' + encodeURIComponent(origin);
-                }
-            }
+            // find (タイトル検索解決) は削除済み (main-56)。
+            // 本物リンクが特定できないカードはその場に留まる。
         } catch(e) {}
         return '';
     }
@@ -2888,7 +2880,7 @@ def protect_markup(base_url, is_challenge=False, is_top_doc=False, nonce=None):
         f"<script{attrs}>//<![CDATA[\n"
         + build_protect_script(base_url, is_challenge, is_top_doc)
         + f"\n//]]></script>"
-        + f'<script src="/__relay/protect.js?v=55"{attrs}></script>'
+        + f'<script src="/__relay/protect.js?v=56"{attrs}></script>'
     )
 
 
@@ -2922,7 +2914,7 @@ def attach_protect_script(
     else:
         soup.insert(0, node)
     ext = soup.new_tag("script")
-    ext["src"] = "/__relay/protect.js?v=55"
+    ext["src"] = "/__relay/protect.js?v=56"
     if nonce:
         ext["nonce"] = nonce
     node.insert_after(ext)
@@ -4250,33 +4242,12 @@ def _adsdk_label(a):
 
 
 def convert_promo_cards(soup, base_url):
-    """本物そっくりの広告カード（item-box）を ID解決リンクへ変換する。
+    """本物そっくりの広告カード（item-box）を除去する。
 
-    判定は v10 と同じ: section.item-box 内のアンカーが全て void href
-    で、かつ最低1つが onclick に openPage( を含むものだけ（/chu/ 実HTML
-    で 120件中 広告40・本物80・混在0 を確認）。
-
-    その40件のタイトルはサイト内検索で実在の動画がヒットする（広告枠
-    が本物のタイトル・サムネを流用し、行き先だけ外部に差し替えたも
-    の）。v11 ではブラウザ側で検索ページを開いたが、セッション付き
-    だと検索URLが /chu/ 配下に回されて失敗した。v12 では:
-      - 全アンカーの onclick（openPage）と target/rel を剥がす
-      - href を /__relay/find?wd=<タイトル>&o=<元オリジン> に付け替え、
-        クリック時にサーバー側が ID を解決して詳細へ 302 する
-    ★ rewrite_html_urls() の後で呼ぶこと（付け替えた href が再び
-      プロキシラップされないように）。
-    タイトルが取れないカードは変換できないので、その場合だけ除去する。
-    戻り値は変換（または除去）したカード数。
+    以前はタイトルから find で詳細へ解決していたが、検索取得が
+    生きてるサイトまでエラー化させるため find ごと削除した
+    (main-56)。広告カードは表示しない。
     """
-    origin = ""
-    try:
-        bp = urlparse(base_url)
-        if bp.scheme in ("http", "https") and bp.netloc:
-            origin = f"{bp.scheme}://{bp.netloc}"
-    except Exception:
-        origin = ""
-    if not origin:
-        return 0
     converted = 0
     for box in soup.select("section.item-box"):
         anchors = box.find_all("a", href=True)
@@ -4286,64 +4257,18 @@ def convert_promo_cards(soup, base_url):
             continue
         if not any("openpage(" in (a.get("onclick") or "").lower() for a in anchors):
             continue
-        # カード全体のタイトル（画像 alt が最も素直）
-        box_label = ""
-        img = box.find("img")
-        if img is not None:
-            box_label = (img.get("alt") or img.get("title") or "").strip()
-        done = False
-        for a in anchors:
-            label = _adsdk_label(a) or box_label
-            if not label:
-                continue
-            if a.has_attr("onclick"):
-                del a["onclick"]
-            if a.has_attr("target"):
-                del a["target"]
-            if a.has_attr("rel"):
-                del a["rel"]
-            a["href"] = (
-                "/__relay/find?wd="
-                + quote(label, safe="")
-                + "&o="
-                + quote(origin, safe="")
-            )
-            a["data-relay-find"] = "1"
-            done = True
-        if done:
-            converted += 1
+        li = box.find_parent("li")
+        if li is not None and len(li.find_all("section", class_="item-box")) == 1:
+            li.decompose()
         else:
-            # タイトル不明では解決へ繋げないので、広告カードとして除去
-            li = box.find_parent("li")
-            if li is not None and len(li.find_all("section", class_="item-box")) == 1:
-                li.decompose()
-            else:
-                box.decompose()
-            converted += 1
+            box.decompose()
+        converted += 1
     return converted
 
 
 def adsdk_fill_void_anchors(soup):
-    """href の無い作品カードに「タイトル検索」を割り当てる。
-
-    この亜種は新着一覧の href を JS 側で埋めるため、SDK を止めると
-    サムネイルが無反応になる。ID は DOM に存在しないので、タイトルで
-    /vodsearch/ へ逃がして実リンクに繋ぐ（GET で動くことを確認済み）。
-    """
-    filled = 0
-    for a in soup.find_all("a"):
-        if a.get("href"):
-            continue
-        if not (a.find("img") is not None or a.find_parent(class_="item-box")):
-            continue
-        label = _adsdk_label(a)
-        if not label:
-            continue
-        a["data-relay-s"] = label
-        if not a.get("role"):
-            a["role"] = "link"
-        filled += 1
-    return filled
+    """削除済み (main-56): href無しカードへのタイトル検索割り当てはしない。"""
+    return 0
 
 
 _ADSDK_SCRIPT = r"""
@@ -4355,33 +4280,7 @@ _ADSDK_SCRIPT = r"""
   //    （POPUP_GUARD）が意図照合で封じる。ここで window.open を
   //    無条件に null へ潰すと正規の新規タブまで死ぬため、上書きしない。
 
-  // 2) href を持たないカード（新着一覧）はタイトル -�索へ逃がす。
-  //    実リンクが付いているカードは data-relay-s が無いので素通り。
-  function searchUrl(t) {
-    return '/vodsearch/-------------/?wd=' + encodeURIComponent(t);
-  }
-  function hit(e) {
-    var el = e.target;
-    if (!el || !el.closest) return null;
-    var a = el.closest('a[data-relay-s]');
-    if (!a) return null;
-    // 実リンクがあるカードは素通り。href 無しと void href
-    // （javascript: / # / 空）は「リンク未設定」として救済対象にする
-    var h = (a.getAttribute('href') || '').trim();
-    if (h && !/^(javascript:|#)/i.test(h)) return null;
-    return a;
-  }
-  window.addEventListener('click', function (e) {
-    if (e.__relayResumed) return;
-    if (typeof e.button === 'number' && e.button !== 0) return;
-    var a = hit(e);
-    if (!a) return;
-    var t = a.getAttribute('data-relay-s') || '';
-    if (!t) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    location.href = searchUrl(t);
-  }, true);
+  // タイトル検索への逃がしは削除済み (main-56)。
 })();
 """
 
@@ -4472,161 +4371,56 @@ def relay_popup_log():
     return Response("", status=204)
 
 
-_find_cache = {}
-_find_cache_lock = threading.Lock()
-
-
-def _find_detail_id(html_text, wd):
-    """検索結果HTMLから、タイトルに最も合う /voddetail/ の ID を返す。"""
-    if not html_text:
-        return ""
-    want = re.sub(r"\s+", "", wd or "")
-    soup = BeautifulSoup(html_text, "lxml")
-
-    def card_title(box):
-        img = box.find("img")
-        if img is not None:
-            t = (img.get("alt") or img.get("title") or "").strip()
-            if t:
-                return t
-        a = box.find("a", title=True)
-        return (a.get("title") or "").strip() if a else ""
-
-    # 1) タイトルが一致するカードを優先
-    for box in soup.select("section.item-box"):
-        t = re.sub(r"\s+", "", card_title(box))
-        if t and want and (t in want or want in t):
-            link = box.select_one("a[href*='/voddetail/']")
-            if link is not None:
-                m = _VODDETAIL_ID_RE.search(link.get("href") or "")
-                if m:
-                    return m.group(1)
-    # 2) 最初の結果カード / 3) 最初の詳細アンカー
-    link = soup.select_one("section.item-box a[href*='/voddetail/']")
-    if link is None:
-        link = soup.find("a", href=re.compile(r"/voddetail/\d+/"))
-    if link is not None:
-        m = _VODDETAIL_ID_RE.search(link.get("href") or "")
-        if m:
-            return m.group(1)
-    # 4) タイトル出現位置の直後にある最初の ID
-    if want:
-        flat = re.sub(r"\s+", "", html_text)
-        pos = flat.find(want)
-        if pos != -1:
-            m = _VODDETAIL_ID_RE.search(flat, pos)
-            if m:
-                return m.group(1)
-    return ""
-
-
 @app.route("/__relay/find")
 def relay_find():
-    """広告カードのタイトルから本物の詳細ページへ解決する。
+    """削除済み (main-56)。検索取得は一切しない。"""
+    return Response("find removed", status=410)
 
-    ブラウザ側で検索ページを開くと、セッション付きでは検索URLが
-    /chu/ 配下に回されてスタートページ化するため（v11 の失敗）、
-    ここでクッキー無しの素のセッションで検索し、最初の
-    /voddetail/{id}/ を引いて /go へ 302 する。
+
+@app.route("/__relay/purge")
+def relay_purge():
+    """find時代の汚染を浄化する (main-56)。
+
+    サーバー側の保存状態 (CFクッキー/失敗カウント/セッション/
+    セグメント・解決キャッシュ) を全消去し、ブラウザ側の
+    名前空間クッキーも失効させてホームへ戻す。
     """
-    import html as html_lib
-
-    wd = (request.args.get("wd") or "").strip()
-    origin = (request.args.get("o") or "").strip().rstrip("/")
-    if not wd or not origin:
-        return Response("bad request", status=400)
+    with _cf_lock:
+        _cf_store.clear()
+        _cf_cooldown.clear()
+    with _host_fail_lock:
+        _host_fail_state.clear()
+    with _sessions_lock:
+        sessions.clear()
+    with _uni_lock:
+        _uni_pc.clear()
     try:
-        op = urlparse(origin)
-        if op.scheme not in ("http", "https") or not op.netloc:
-            return Response("bad origin", status=400)
-        host_ip = socket.gethostbyname(op.hostname or "")
-        if not ALLOW_PRIVATE and not ipaddress.ip_address(host_ip).is_global:
-            return Response("forbidden origin", status=403)
+        with _eng_seg_lock:
+            _eng_seg_cache.clear()
     except Exception:
-        return Response("bad origin", status=400)
+        pass
+    session.clear()
+    resp = redirect("/")
+    for name in list(request.cookies.keys()):
+        if name.startswith("relay_") or _COOKIE_PREFIX_RE.match(name):
+            resp.delete_cookie(name, path="/")
+    resp.set_cookie("relay_purged", "56", path="/", max_age=31536000)
+    return resp
 
-    cache_key = (origin, wd)
-    with _find_cache_lock:
-        cached = _find_cache.get(cache_key)
-    if cached:
-        return redirect(cached, code=302)
 
-    search_url = origin + "/vodsearch/-------------/?wd=" + quote(wd, safe="")
-    detail_url = ""
-    tries = []
-
-    def _fetch(label, use_requests=False, proxies="default"):
-        kwargs = dict(
-            impersonate=CF_IMPERSONATE,
-            timeout=(4, 10),
-            verify=UPSTREAM_VERIFY,
-            accept_encoding=ACCEPT_ENCODING,
-        )
-        if proxies == "default":
-            kwargs["proxies"] = upstream_proxy_map()
-        elif proxies == "none":
-            kwargs["proxies"] = {}
-        try:
-            if use_requests:
-                r = requests.get(
-                    search_url,
-                    timeout=(4, 10),
-                    verify=UPSTREAM_VERIFY,
-                    proxies={"http": None, "https": None},
-                )
-            else:
-                r = crequests.get(search_url, **kwargs)
-        except Exception as exc:
-            tries.append((label, type(exc).__name__))
-            return ""
-        tries.append((label, r.status_code))
-        body = r.content or b""
-        if not body:
-            return ""
-        return _find_detail_id(body.decode("utf-8", errors="replace"), wd)
-
-    # 3経路を並列に投げ、最初に当たったものを採用する。
-    # 直列だと1経路20秒×3で読み込みが止まって見えるため (main-50)。
-    detail_id = ""
-    pool = ThreadPoolExecutor(max_workers=3)
+@app.after_request
+def _purge_once(resp):
+    # デプロイ後最初のアクセスで、find時代にブラウザへ植えた
+    # 名前空間クッキーを一度だけ失効させる (main-56)。
     try:
-        futs = [
-            pool.submit(_fetch, "warp"),
-            pool.submit(_fetch, "direct", proxies="none"),
-            pool.submit(_fetch, "requests", use_requests=True),
-        ]
-        try:
-            for fut in as_completed(futs, timeout=15):
-                try:
-                    got = fut.result()
-                except Exception:
-                    got = ""
-                if got:
-                    detail_id = got
-                    break
-        except FuturesTimeout:
-            pass
-    finally:
-        # 遅い経路の完了を待たずに返す (待つと並列化の意味が無い)
-        pool.shutdown(wait=False)
-    log.info("find: wd=%s -> id=%s tries=%s", wd[:40], detail_id or "-", tries)
-    if detail_id:
-        detail_url = f"{origin}/voddetail/{detail_id}/"
-
-    if detail_url:
-        go = ("/__relay/u_direct?u=" + quote(eng_b64e(detail_url), safe="")
-              if globals().get("UNI_DIRECT_DETAIL")
-              else "/go?url=" + quote(detail_url, safe=""))
-        with _find_cache_lock:
-            _find_cache[cache_key] = go
-        return redirect(go, code=302)
-    page = (
-        "<!doctype html><meta charset='utf-8'>"
-        "<title>見つかりませんでした</title>"
-        f"<p>「{html_lib.escape(wd)}」は見つかりませんでした。</p>"
-        f"<p><a href='/go?url={quote(search_url, safe='')}'>検索ページを開く</a></p>"
-    )
-    return Response(page, status=404, content_type="text/html; charset=utf-8")
+        if request.cookies.get("relay_purged") != "56":
+            for name in list(request.cookies.keys()):
+                if name.startswith("relay_") or _COOKIE_PREFIX_RE.match(name):
+                    resp.delete_cookie(name, path="/")
+            resp.set_cookie("relay_purged", "56", path="/", max_age=31536000)
+    except Exception:
+        pass
+    return resp
 
 
 @app.route("/__relay/clear", methods=["GET", "POST"])
@@ -4680,7 +4474,7 @@ def relay_status():
         }
     return jsonify(
         {
-            "build": "main-55",
+            "build": "main-56",
             "cf_impersonate": CF_IMPERSONATE,
             "accept_encoding": ACCEPT_ENCODING,
             "disable_sw": DISABLE_SW,
@@ -5030,15 +4824,6 @@ def _nav_recovery_url(ref_url, *candidate_urls):
                 detail = f"{origin}/voddetail/{val}/"
                 if detail not in candidate_urls:
                     return "/go?url=" + urllib.parse.quote(detail, safe="")
-        for key in ("wd", "title", "name", "keyword", "q"):
-            val = str(params.get(key) or "").strip()
-            if 4 <= len(val) <= 100 and not val.startswith(("http://", "https://")):
-                return (
-                    "/__relay/find?wd="
-                    + urllib.parse.quote(val, safe="")
-                    + "&o="
-                    + urllib.parse.quote(origin, safe="")
-                )
     except Exception:
         pass
     return ""
